@@ -24,6 +24,12 @@ struct LoudrGenerateConfig {
     uint32_t seed = 0;
     // Flow Euler steps; the checkpoint's n_cfm_timesteps (2 for loudR-1).
     int64_t flow_steps = 2;
+    // LR-SAMPLER-v1 extras from the manifest: pause tokens exempt from the
+    // min-p floor, and the EOS floor (stop unreachable below
+    // max(min_tokens_floor, n_text_tokens * min_tokens_text_ratio)).
+    std::vector<int32_t> silence_token_ids;
+    int64_t min_tokens_floor = 10;
+    float min_tokens_text_ratio = 1.2f;
 };
 
 // Orchestrates the loudR-1 pipeline for built-in voices:
@@ -56,6 +62,13 @@ private:
     std::unique_ptr<T3InferenceComponent> t3_;
     std::unique_ptr<engine::codecs::s3gen::S3GenRuntime> s3gen_;
     LoudrGenerateConfig manifest_defaults_;
+    // loudR's static decode window (manifest window config): the flow stage
+    // always conditions on [static_prompt_tokens | static_length] tokens, the
+    // query padded with pad_token_id. Zero means "no static window" (exact
+    // lengths, full prompt).
+    int64_t static_window_length_ = 0;
+    int64_t static_prompt_tokens_ = 0;
+    int32_t pad_token_id_ = 0;
     std::vector<std::string> voice_ids_;
     mutable std::unordered_map<std::string, LoudrVoiceProfile> voice_cache_;
     mutable std::mutex voice_cache_mutex_;

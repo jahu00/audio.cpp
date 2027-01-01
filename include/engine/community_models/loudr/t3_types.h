@@ -87,6 +87,11 @@ struct T3GenerateRequest {
     float repetition_penalty = 1.2f;
     float guidance_scale = 0.5f;
     uint32_t seed = 0;
+    // LR-SAMPLER-v1 details (loudkit manifest): silence tokens are exempt
+    // from the min-p floor, and the stop token stays unreachable until
+    // eos_floor tokens have been generated.
+    std::vector<int32_t> silence_token_ids;
+    int64_t eos_floor = 0;
 };
 
 struct T3GenerateOutputs {

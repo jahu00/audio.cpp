@@ -3378,6 +3378,7 @@ audiocpp_add_model(chatterbox_turbo
 audiocpp_add_model(loudr
     SOURCES
         src/community_models/loudr/components/component_weights.cpp
+        src/community_models/loudr/components/loudr_sampler.cpp
         src/community_models/loudr/t3_weights.cpp
         src/community_models/loudr/t3_component.cpp
         src/community_models/loudr/text_tokenizer.cpp

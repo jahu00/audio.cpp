@@ -1,5 +1,7 @@
 #include "components/t3_runtime.h"
 
+#include "components/loudr_sampler.h"
+
 #include "engine/framework/debug/trace.h"
 
 #include <chrono>
@@ -618,17 +620,31 @@ T3GenerateOutputs T3InferenceComponent::generate_speech_tokens(const T3GenerateR
             }
         }
         auto sampling_started = std::chrono::steady_clock::now();
-        apply_repetition_penalty_in_place(logits, generated_ids, request.repetition_penalty, sampling_mask);
+        int32_t next_token = 0;
         if (request.do_sample) {
+            // LR-SAMPLER-v1 (loudkit sampler.py): repetition penalty, then
+            // temperature, EOS-floor stop masking, logit-space min-p with
+            // silence exemptions, and a Philox Gumbel-max draw. The penalty
+            // lives inside the sampler so all arithmetic matches the numpy
+            // reference in double precision.
+            components::LoudrSamplingParams sampling_params;
+            sampling_params.repetition_penalty = request.repetition_penalty;
+            sampling_params.temperature = request.temperature;
+            sampling_params.min_p = request.min_p;
+            sampling_params.silence_token_ids = request.silence_token_ids;
+            sampling_params.stop_token = kStopSpeechToken;
+            sampling_params.eos_floor = request.eos_floor;
+            sampling_params.seed = request.seed;
+            next_token = components::loudr_sample(logits, generated_ids, sampling_params);
+        } else {
+            apply_repetition_penalty_in_place(logits, generated_ids, request.repetition_penalty, sampling_mask);
             if (request.temperature != 1.0f) {
                 for (float & value : logits) {
                     value /= request.temperature;
                 }
             }
-            apply_min_p_in_place(logits, request.min_p, sampling_probs);
-            apply_top_p_in_place(logits, request.top_p, sampling_probs, sampling_order, sampling_mask);
+            next_token = sample_from_logits(logits, false, rng);
         }
-        const int32_t next_token = sample_from_logits(logits, request.do_sample, rng);
         outputs.sampling_ms += std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - sampling_started).count();
         generated_ids.push_back(next_token);
