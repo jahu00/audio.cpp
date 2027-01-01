@@ -554,24 +554,10 @@ T3LayerBackendOutputs build_t3_layer_backend(
     all_k_heads = contiguous(ctx, all_k_heads);
     all_v_heads = contiguous(ctx, all_v_heads);
 
-    core::TensorValue mask;
-    if (attention_mask.has_value()) {
-        mask = *attention_mask;
-    } else {
-        auto causal = core::make_tensor(
-            ctx,
-            GGML_TYPE_F32,
-            core::TensorShape::from_dims(
-                {all_k.shape.dims[1], input.shape.dims[1], 1, input.shape.dims[0]}));
-        ggml_set_zero(causal.tensor);
-        mask = core::wrap_tensor(
-            ggml_diag_mask_inf(
-                ctx.ggml,
-                causal.tensor,
-                prefix_key_ready.has_value() ? static_cast<int>(prefix_key_ready->shape.dims[1]) : 0),
-            causal.shape,
-            GGML_TYPE_F32);
+    if (!attention_mask.has_value()) {
+        throw std::runtime_error("build_t3_layer_backend requires an explicit attention mask");
     }
+    const auto & mask = *attention_mask;
 
     auto * flash = ggml_flash_attn_ext(
         ctx.ggml,
@@ -588,7 +574,10 @@ T3LayerBackendOutputs build_t3_layer_backend(
         core::TensorShape::from_dims(
             {q_heads.shape.dims[0], q_heads.shape.dims[2], q_heads.shape.dims[1], head_dim}),
         GGML_TYPE_F32);
-    context = modules::TransposeModule({{0, 2, 1, 3}, 4}).build(ctx, context);
+    // The flash-attn result is written permuted as [batch][seq][head][head_dim];
+    // the wrap above already declares that layout, so merge the head and
+    // head_dim dims directly. (Do NOT transpose again: that scrambles rows
+    // whenever seq_len > 1.)
     context = contiguous(ctx, context);
     context = core::reshape_tensor(ctx, context, core::TensorShape::from_dims({input.shape.dims[0], input.shape.dims[1], hidden_size}));
     context = modules::LinearModule({hidden_size, hidden_size, false}).build(ctx, context, {o_w, std::nullopt});
@@ -1077,6 +1066,8 @@ private:
 struct T3PrefillBackendOutput {
     std::vector<float> logits;
     T3BackendCacheState cache;
+    // Parity-probe readback: per-layer hidden states (batch * seq * hidden).
+    std::vector<std::vector<float>> layer_hiddens;
 };
 
 class T3PrefillBackendRunner {
@@ -1125,6 +1116,28 @@ public:
                 GGML_TYPE_I32,
                 core::TensorShape::from_dims({seq_len_}));
 
+            // Causal attention mask, written from the host before every run
+            // (the decode runner does the same for its mask). Layout matches
+            // ggml_flash_attn_ext's mask convention: {kv, q, heads, batch} with
+            // batch/head broadcast, 0.0f where attention is allowed and
+            // -infinity elsewhere. Query i may attend to keys j <= i + prefix.
+            // ggml mask layout is {kv, q, heads, batch} in ne order (heads and
+            // batch broadcast); from_dims takes the reversed logical order.
+            mask_ = core::make_tensor(
+                ctx,
+                GGML_TYPE_F16,
+                core::TensorShape::from_dims({1, 1, seq_len_, prefix_steps_ + seq_len_}));
+            {
+                const int64_t kv_len = prefix_steps_ + seq_len_;
+                mask_values_.resize(static_cast<size_t>(kv_len * seq_len_));
+                for (int64_t query = 0; query < seq_len_; ++query) {
+                    for (int64_t key = 0; key < kv_len; ++key) {
+                        mask_values_[static_cast<size_t>(query * kv_len + key)] =
+                            key <= query + prefix_steps_ ? 0.0f : -std::numeric_limits<float>::infinity();
+                    }
+                }
+            }
+
             if (prefix_steps_ > 0) {
                 prefix_key_tensors_.reserve(weights.layers.size());
                 prefix_value_tensors_.reserve(weights.layers.size());
@@ -1143,6 +1156,8 @@ public:
             auto hidden = input_hidden_;
             current_keys_.reserve(weights.layers.size());
             current_values_.reserve(weights.layers.size());
+            // Parity probes read these; production ignores them.
+            layer_hidden_tensors_.reserve(weights.layers.size());
             for (size_t layer_index = 0; layer_index < weights.layers.size(); ++layer_index) {
                 const std::optional<core::TensorValue> prefix_key = prefix_steps_ > 0
                     ? std::optional<core::TensorValue>(prefix_key_tensors_[layer_index])
@@ -1159,10 +1174,12 @@ public:
                     num_heads_,
                     num_kv_heads_,
                     prefix_key,
-                    prefix_value);
+                    prefix_value,
+                    mask_);
                 hidden = layer_outputs.hidden;
                 current_keys_.push_back(layer_outputs.key);
                 current_values_.push_back(layer_outputs.value);
+                layer_hidden_tensors_.push_back(hidden);
             }
 
             hidden_out_ = modules::RMSNormModule({hidden_size_, 1.0e-5f, true, false}).build(
@@ -1177,6 +1194,9 @@ public:
 
             graph_ = ggml_new_graph_custom(ggml_, 131072, false);
             ggml_build_forward_expand(graph_, logits_out_.tensor);
+            for (const auto & layer_hidden : layer_hidden_tensors_) {
+                ggml_build_forward_expand(graph_, layer_hidden.tensor);
+            }
             for (const auto & key : current_keys_) {
                 ggml_build_forward_expand(graph_, key.tensor);
             }
@@ -1233,7 +1253,10 @@ public:
             same_backend(backend_config_, backend_config);
     }
 
-    T3PrefillBackendOutput run(const std::vector<float> & input_hidden, const T3BackendCacheState & prefix_state) {
+    T3PrefillBackendOutput run(
+        const std::vector<float> & input_hidden,
+        const T3BackendCacheState & prefix_state,
+        bool read_layer_hiddens = false) {
         if (static_cast<int64_t>(input_hidden.size()) != batch_ * seq_len_ * hidden_size_) {
             throw std::runtime_error("T3 prefill runner input size mismatch");
         }
@@ -1250,6 +1273,7 @@ public:
         }
 
         core::write_tensor_f32(input_hidden_, input_hidden);
+        core::write_tensor_f16(mask_, mask_values_);
         if (prefix_steps_ > 0) {
             for (size_t layer_index = 0; layer_index < prefix_state.layers.size(); ++layer_index) {
                 write_prefix_tensor(prefix_key_tensors_[layer_index], prefix_state.layers[layer_index].key);
@@ -1274,6 +1298,12 @@ public:
                 out.logits.data() + static_cast<std::ptrdiff_t>(dst));
         }
 
+        if (read_layer_hiddens && !layer_hidden_tensors_.empty()) {
+            out.layer_hiddens.reserve(layer_hidden_tensors_.size());
+            for (const auto & layer_hidden : layer_hidden_tensors_) {
+                out.layer_hiddens.push_back(core::read_tensor_f32(layer_hidden.tensor));
+            }
+        }
         out.cache.batch = batch_;
         out.cache.hidden_size = hidden_size_;
         out.cache.num_heads = num_heads_;
@@ -1363,6 +1393,9 @@ private:
     core::TensorValue positions_;
     core::TensorValue hidden_out_;
     core::TensorValue logits_out_;
+    core::TensorValue mask_;
+    std::vector<float> mask_values_;
+    std::vector<core::TensorValue> layer_hidden_tensors_;
     std::vector<core::TensorValue> prefix_key_tensors_;
     std::vector<core::TensorValue> prefix_value_tensors_;
     std::vector<core::TensorValue> current_keys_;

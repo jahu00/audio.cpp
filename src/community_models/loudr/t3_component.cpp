@@ -46,7 +46,8 @@ std::vector<float> build_positioned_token_embeddings(
     int64_t hidden_size,
     const std::vector<int32_t> & tokens,
     int64_t batch,
-    bool zero_second_batch_tokens) {
+    bool zero_second_batch_tokens,
+    int64_t position_offset = 0) {
     const int64_t seq_len = batch == 0 ? 0 : static_cast<int64_t>(tokens.size()) / batch;
     auto embeddings = engine::community_models::loudr::gather_rows(token_table, token_rows, hidden_size, tokens);
     if (zero_second_batch_tokens && batch > 1) {
@@ -60,7 +61,7 @@ std::vector<float> build_positioned_token_embeddings(
     positions.reserve(static_cast<size_t>(batch * seq_len));
     for (int64_t batch_index = 0; batch_index < batch; ++batch_index) {
         for (int64_t pos = 0; pos < seq_len; ++pos) {
-            positions.push_back(static_cast<int32_t>(pos));
+            positions.push_back(static_cast<int32_t>(pos + position_offset));
         }
     }
     const auto position_embeddings = engine::community_models::loudr::gather_rows(
@@ -446,10 +447,10 @@ T3GenerateOutputs T3InferenceComponent::generate_speech_tokens(const T3GenerateR
     const int64_t batch = use_cfg ? 2 : 1;
     TorchMt19937 rng(request.seed);
 
+    // loudkit's prefill layout is [cond | framed text | bos | continuation
+    // tokens]; the bos row is appended explicitly by the sequence builder, so
+    // the speech block carries only caller-supplied continuation tokens.
     std::vector<int32_t> generated_ids = request.initial_speech_tokens;
-    if (generated_ids.empty()) {
-        generated_ids.push_back(kStartSpeechToken);
-    }
 
     T3GenerateOutputs outputs;
     outputs.predicted_tokens.reserve(static_cast<size_t>(request.max_new_tokens));
@@ -547,7 +548,8 @@ T3GenerateOutputs T3InferenceComponent::generate_speech_tokens(const T3GenerateR
         hidden_size,
         batched_speech_tokens,
         batch,
-        false);
+        false,
+        /*position_offset=*/1);
 
     std::vector<float> sequence_embeddings(static_cast<size_t>(batch * dynamic_length * hidden_size), 0.0f);
     for (int64_t batch_index = 0; batch_index < batch; ++batch_index) {
@@ -664,7 +666,7 @@ T3GenerateOutputs T3InferenceComponent::generate_speech_tokens(const T3GenerateR
             std::chrono::steady_clock::now() - step_started).count();
     }
 
-    const size_t initial_count = request.initial_speech_tokens.empty() ? 1 : request.initial_speech_tokens.size();
+    const size_t initial_count = request.initial_speech_tokens.size();
     if (generated_ids.size() > initial_count) {
         outputs.predicted_tokens.assign(generated_ids.begin() + static_cast<ptrdiff_t>(initial_count), generated_ids.end());
     } else {
@@ -681,6 +683,146 @@ void T3InferenceComponent::release_runtime_graphs() const {
 
 void T3InferenceComponent::release_runtime_cache() const {
     state_->release_runtime_cache();
+}
+
+
+T3InferenceComponent::PrefillProbeOutputs T3InferenceComponent::probe_prefill(
+    const T3GenerateRequest & request, int64_t max_rows) const {
+    // Test-only: runs the same prefill path as generate_speech_tokens but
+    // returns the last-row logits and the cache state instead of decoding.
+    // max_rows >= 0 truncates the sequence to the first max_rows rows.
+    constexpr int32_t kProbeStartSpeechToken = 6561;
+    const auto & backend_config = execution_context_->config();
+    set_t3_host_thread_count(static_cast<size_t>(std::max(1, backend_config.threads)));
+
+    ConditioningInput input;
+    input.speaker_embedding = request.speaker_embedding;
+    input.cond_prompt_speech_tokens = request.cond_prompt_speech_tokens;
+    input.emotion_adv = request.emotion_adv;
+    input.text_tokens = request.text_tokens;
+    input.batch = 1;
+    input.cond_prompt_length = static_cast<int64_t>(request.cond_prompt_speech_tokens.size());
+    input.text_length = static_cast<int64_t>(request.text_tokens.size());
+    input.speech_length = 0;
+    input.guidance_scale = 0.0f;
+
+    const auto prepared = prepare_conditioning_inputs(input);
+    const int64_t hidden_size = weights_->hidden_size;
+    int64_t seq_len = prepared.total_length + 1;  // + bos
+
+    if (max_rows >= 0 && max_rows < seq_len) {
+        seq_len = max_rows;
+    }
+    std::vector<float> sequence = prepared.combined_embeddings;  // [cond | text]
+    sequence.resize(static_cast<size_t>(seq_len * hidden_size));
+    const auto speech_embedding_weight = engine::assets::tensor_data_to_f32(
+        "speech_emb.weight", weights_->speech_embedding_weight);
+    const auto speech_position_weight = engine::assets::tensor_data_to_f32(
+        "speech_pos_emb.emb.weight", weights_->speech_position_weight);
+    if (seq_len > prepared.total_length) {
+        float * bos_dst = sequence.data() + static_cast<ptrdiff_t>(prepared.total_length * hidden_size);
+        const float * token_emb = speech_embedding_weight.data() + static_cast<ptrdiff_t>(kProbeStartSpeechToken * hidden_size);
+        for (int64_t i = 0; i < hidden_size; ++i) {
+            bos_dst[i] = token_emb[i] + speech_position_weight[static_cast<ptrdiff_t>(i)];
+        }
+    }
+
+    std::shared_ptr<T3PrefillBackendRunner> runner;
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        runner = state_->get_prefill_runner(1, 0, seq_len, backend_config, *weights_);
+    }
+    T3BackendCacheState empty_cache;
+    empty_cache.batch = 1;
+    empty_cache.hidden_size = hidden_size;
+    empty_cache.num_heads = weights_->num_heads;
+    empty_cache.kv_dim = weights_->num_kv_heads * (hidden_size / weights_->num_heads);
+    empty_cache.head_dim = hidden_size / weights_->num_heads;
+    empty_cache.steps = 0;
+    empty_cache.layers = std::vector<T3BackendLayerState>(weights_->layers.size());
+
+    PrefillProbeOutputs outputs;
+    auto prefill_result = runner->run(sequence, empty_cache, /*read_layer_hiddens=*/true);
+    outputs.logits = std::move(prefill_result.logits);
+    outputs.embeddings = std::move(sequence);
+    for (const auto & layer : prefill_result.cache.layers) {
+        outputs.layer_keys.push_back(layer.key);
+    }
+    outputs.layer_hiddens = std::move(prefill_result.layer_hiddens);
+    outputs.cache = std::make_shared<T3BackendCacheState>(std::move(prefill_result.cache));
+    return outputs;
+}
+
+T3InferenceComponent::PrefillProbeOutputs T3InferenceComponent::probe_prefill_embeddings(
+    const std::vector<float> & embeddings) const {
+    // Test-only: runs the prefill runner directly on a caller-built embedding
+    // sequence (positions default to arange inside the runner).
+    const auto & backend_config = execution_context_->config();
+    set_t3_host_thread_count(static_cast<size_t>(std::max(1, backend_config.threads)));
+    const int64_t hidden_size = weights_->hidden_size;
+    if (embeddings.size() % static_cast<size_t>(hidden_size) != 0 || embeddings.empty()) {
+        throw std::runtime_error("probe_prefill_embeddings: bad embedding size");
+    }
+    const int64_t seq_len = static_cast<int64_t>(embeddings.size()) / hidden_size;
+
+    std::shared_ptr<T3PrefillBackendRunner> runner;
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        runner = state_->get_prefill_runner(1, 0, seq_len, backend_config, *weights_);
+    }
+    T3BackendCacheState empty_cache;
+    empty_cache.batch = 1;
+    empty_cache.hidden_size = hidden_size;
+    empty_cache.num_heads = weights_->num_heads;
+    empty_cache.kv_dim = weights_->num_kv_heads * (hidden_size / weights_->num_heads);
+    empty_cache.head_dim = hidden_size / weights_->num_heads;
+    empty_cache.steps = 0;
+    empty_cache.layers = std::vector<T3BackendLayerState>(weights_->layers.size());
+
+    PrefillProbeOutputs outputs;
+    auto prefill_result = runner->run(embeddings, empty_cache, /*read_layer_hiddens=*/true);
+    outputs.logits = std::move(prefill_result.logits);
+    outputs.embeddings = embeddings;
+    for (const auto & layer : prefill_result.cache.layers) {
+        outputs.layer_keys.push_back(layer.key);
+    }
+    outputs.layer_hiddens = std::move(prefill_result.layer_hiddens);
+    outputs.cache = std::make_shared<T3BackendCacheState>(std::move(prefill_result.cache));
+    return outputs;
+}
+
+T3InferenceComponent::StepProbeOutputs T3InferenceComponent::probe_step(
+    const std::shared_ptr<void> & cache_handle,
+    int32_t token,
+    int64_t learned_position,
+    int64_t rope_position) const {
+    // Test-only: one decode step from a probe cache state. The updated cache
+    // state is exported from the device so callers can chain decode steps.
+    const auto & backend_config = execution_context_->config();
+    const int64_t hidden_size = weights_->hidden_size;
+    const auto & cache = *std::static_pointer_cast<const T3BackendCacheState>(cache_handle);
+    const int64_t capacity = cache.steps + 16;
+    std::shared_ptr<T3DecodeBackendRunner> runner;
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        runner = state_->get_runner(1, capacity, backend_config, *weights_);
+    }
+    runner->import_state(cache);
+
+    const auto speech_embedding_weight = engine::assets::tensor_data_to_f32(
+        "speech_emb.weight", weights_->speech_embedding_weight);
+    const auto speech_position_weight = engine::assets::tensor_data_to_f32(
+        "speech_pos_emb.emb.weight", weights_->speech_position_weight);
+    std::vector<float> next_embed(static_cast<size_t>(hidden_size));
+    const float * token_emb = speech_embedding_weight.data() + static_cast<ptrdiff_t>(token * hidden_size);
+    const float * pos_emb = speech_position_weight.data() + static_cast<ptrdiff_t>(learned_position * hidden_size);
+    for (int64_t i = 0; i < hidden_size; ++i) {
+        next_embed[static_cast<size_t>(i)] = token_emb[i] + pos_emb[i];
+    }
+    StepProbeOutputs outputs;
+    outputs.logits = runner->step(next_embed, rope_position);
+    outputs.cache = std::make_shared<T3BackendCacheState>(runner->export_state_from_device());
+    return outputs;
 }
 
 }  // namespace engine::community_models::loudr

@@ -3392,6 +3392,11 @@ audiocpp_add_model(loudr
         engine::community_models::loudr::make_loudr_loader
 )
 
+add_executable(loudr_tokens EXCLUDE_FROM_ALL tests/loudr/loudr_tokens_main.cpp)
+target_link_libraries(loudr_tokens PRIVATE engine_runtime ggml)
+add_executable(loudr_t3_logits EXCLUDE_FROM_ALL tests/loudr/loudr_t3_logits_main.cpp)
+target_link_libraries(loudr_t3_logits PRIVATE engine_runtime ggml)
+
 audiocpp_add_model(ace_step
     SOURCES
         src/models/ace_step/assets.cpp

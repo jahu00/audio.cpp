@@ -55,15 +55,27 @@ LoudrTTSComponent::LoudrTTSComponent(
 
     frontend_ = LoudrTextFrontend::load(assets_->resources.require_file("tokenizer_json"));
 
-    t3_weights_ = load_t3_inference_weights(*assets_->t3_weights, execution_context);
+    // loudkit's reference graphs compute the T3 stack in fp32 (its ONNX export
+    // upcasts the fp16 checkpoint weights), and its RMSNorm explicitly normalizes
+    // in fp32 because fp16 activations overflow on 1024-wide variance. Load the
+    // graph weights as F32 so audio.cpp's activations stay fp32 too; the values
+    // are exactly representable since they originate from fp16.
+    t3_weights_ = load_t3_inference_weights(
+        *assets_->t3_weights, execution_context, engine::assets::TensorStorageType::F32);
     t3_ = std::make_unique<T3InferenceComponent>(t3_weights_, execution_context);
 
     engine::codecs::s3gen::S3GenConfig s3gen_config;  // Conditional variant, defaults match the checkpoint.
+    // loudR's mel2wav ships plain weights (no torch weight-norm parametrization),
+    // so the HiFT vocoder loads under the Canonical layout -- the same layout the
+    // repacked Chatterbox Turbo package uses.
+    engine::codecs::s3gen::S3GenWeightBinding s3gen_binding;
+    s3gen_binding.vocoder_layout = engine::modules::HiftVocoderWeightLayout::Canonical;
     s3gen_ = std::make_unique<engine::codecs::s3gen::S3GenRuntime>(
         assets_->s3gen_weights,
         execution_context,
         s3gen_config,
-        engine::codecs::s3gen::S3GenRuntimeOptions{engine::assets::TensorStorageType::Native});
+        engine::codecs::s3gen::S3GenRuntimeOptions{engine::assets::TensorStorageType::Native},
+        s3gen_binding);
 
     voice_ids_ = list_loudr_voices(*assets_->voices);
     if (voice_ids_.empty()) {

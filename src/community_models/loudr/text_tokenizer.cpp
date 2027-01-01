@@ -31,35 +31,27 @@ std::string collapse_wrapped_spaces(const std::vector<uint32_t> & codepoints) {
     size_t i = 0;
     while (i < codepoints.size()) {
         const uint32_t cp = codepoints[i];
+        // The reference regex is `(?<! ) *[wrapped][wrapped|space]*`: a match may
+        // start at a run of spaces that is followed by a wrapped-space character,
+        // or directly at a wrapped-space character. Either way the whole run
+        // collapses to one space.
+        const bool starts_with_wrapped = is_wrapped_space_codepoint(cp);
+        bool run_starts_here = starts_with_wrapped;
         if (cp == ' ') {
-            // Look ahead: does this space run contain a wrapped-space character?
             size_t j = i;
             while (j < codepoints.size() && codepoints[j] == ' ') {
                 ++j;
             }
-            bool has_wrapped = false;
-            size_t k = j;
-            while (k < codepoints.size() && (codepoints[k] == ' ' || is_wrapped_space_codepoint(codepoints[k]))) {
-                if (is_wrapped_space_codepoint(codepoints[k])) {
-                    has_wrapped = true;
-                }
+            run_starts_here = j < codepoints.size() && is_wrapped_space_codepoint(codepoints[j]);
+        }
+        if (run_starts_here) {
+            size_t k = i;
+            while (k < codepoints.size() &&
+                   (codepoints[k] == ' ' || is_wrapped_space_codepoint(codepoints[k]))) {
                 ++k;
             }
-            if (has_wrapped) {
-                // The whole run (spaces + wrapped chars) collapses to one space;
-                // continue after it. Leading plain spaces before the run were
-                // already kept when the run started at a non-space character;
-                // here the reference's (?<! ) lookbehind would have prevented the
-                // match from starting at these spaces only when a space precedes,
-                // which cannot happen mid-scan.
-                out += ' ';
-                i = k;
-                continue;
-            }
-            for (size_t s = i; s < j; ++s) {
-                out += unicode_cpt_to_utf8(codepoints[s]);
-            }
-            i = j;
+            out += ' ';
+            i = k;
             continue;
         }
         out += unicode_cpt_to_utf8(cp);

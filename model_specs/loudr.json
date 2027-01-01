@@ -30,8 +30,7 @@
   },
   "capabilities": {
     "tts": [
-      "built_in_voices",
-      "long_form"
+      "built_in_voices"
     ]
   },
   "options": {
@@ -86,7 +85,16 @@
         "description": "Weight storage type for T3 and S3Gen graphs; defaults to the package's native storage. The S3Gen mel2wav HiFT source and flow encoder keep float32 regardless (per the upstream dtype rationale).",
         "required": false
       }
-    ]
+    ],
+    "load": []
+  },
+  "package_defaults": {
+    "download": {
+      "kind": "huggingface_snapshot",
+      "repo": "loudreader/loudr-1",
+      "revision": "main",
+      "gated": false
+    }
   },
   "packages": [
     {
@@ -102,6 +110,18 @@
       "strip_prefix": "loudR-1-GGUF"
     }
   ],
+  "dependencies": [],
+  "ui": {
+    "recommended_package": "loudr_orig",
+    "tags": [
+      "TTS",
+      "GGUF"
+    ],
+    "docs": [
+      "docs/tts.md",
+      "docs/gguf.md"
+    ]
+  },
   "sources": [
     {
       "format": "gguf",
