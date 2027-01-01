@@ -1,0 +1,135 @@
+# loudR-1 (community model)
+
+[loudR-1](https://huggingface.co/loudreader/loudr-1) from the
+[loudkit](https://github.com/loudreader/loudkit) project is a compact multilingual
+TTS model (24 kHz output, 25 Hz speech tokens, Apache-2.0): a Llama-style **T3**
+token generator (16 layers, grouped-query attention, a 32-query perceiver over the
+voice/speaker conditioning), a **conditional-flow-matching S3Gen** decoder
+(shared with Chatterbox/Chatterbox Turbo in this codebase), and a **HiFT/NSF**
+vocoder. It ships 64 built-in voice profiles across ten languages
+(en, es, de, pt, fr, it, pl, nl, sv, da).
+
+**Status: experimental.** The base loudr-1 model loads and generates audio end to
+end, validated bit-close against the loudkit Python reference (see
+[Parity](#parity-and-validation) below). This family lives under `community_models`
+rather than the core model tree because it does not yet carry the CUDA/Vulkan/Metal
+runtime test coverage core models have. Not yet supported:
+
+- **loudr-1-turbo** (`fusion_mtp2` two-token decode) — planned; the base model's
+  single-token loop refuses turbo checkpoints rather than mis-decoding them.
+- **Voice cloning** via reference audio — the 64 shipped voice profiles are the
+  only voices; a cloning request fails with a clear error.
+- **Streaming** — offline synthesis only.
+- **Long-form text** — one 255-token window (~10 s) per request; requests that
+  need more tokens are truncated with a warning. loudkit's sentence-chunked
+  multi-window rendering (`stream.joined`) is planned.
+- **Full text funnel** — plain-text synthesis works in all ten languages; the
+  language-specific normalization (numbers, dates, letters) that loudkit's frontend
+  applies is English-complete and the other nine are planned.
+
+## Packaging: convert the upstream checkpoint
+
+loudR-1 publishes its weights as safetensors on Hugging Face; there is no
+third-party GGUF to repack.
+[`tools/gguf/loudr_convert.py`](../../tools/gguf/loudr_convert.py) converts the
+checkpoint into one self-contained, audio.cpp-native GGUF:
+
+- T3, S3Gen (flow + `mel2wav` HiFT), and the 64 voice profiles move into this
+  project's `/`-delimited packed-GGUF namespace convention (`t3/`, `s3gen/`,
+  `voices/`). The S3Gen tensor names are exactly what the shared S3Gen flow /
+  HiFT-vocoder loader already expects, so that loader runs unmodified.
+- The checkpoint's dtype map is respected: `t3` f16, `s3gen.flow` f32 with the
+  estimator in f16, `s3gen.mel2wav` **f32** (fp16 mel2wav produces an audible
+  ~12 kHz NSF phase artifact — the manifest ships these dtypes deliberately).
+- `tokenizer.json` and `manifest.json` are embedded as sidecars; the model spec
+  (`model_specs/loudr.json`) is embedded in the GGUF.
+- Token arrays in the voice profiles are cast int64→int32; `prompt_mel` ships
+  mel-first and the converter transposes it to frames-first.
+
+### Converting it yourself
+
+```bash
+# 1. Build the converter
+cmake --build build/debug --parallel --target audiocpp_gguf
+
+# 2. Download the checkpoint (~11 GB)
+hf download loudreader/loudr-1 --local-dir models/loudr-1
+
+# 3. Convert (orig dtype keeps the checkpoint's f16/f32 split)
+python3 tools/gguf/loudr_convert.py \
+    --model-dir models/loudr-1 \
+    --output models/loudR-1-GGUF/loudr-1-orig.gguf \
+    --converter build/debug/bin/audiocpp_gguf \
+    --work-dir /tmp/loudr-convert --overwrite
+```
+
+Verify with `build/debug/bin/audiocpp_gguf --inspect models/loudR-1-GGUF/loudr-1-orig.gguf`
+(expect `embedded_sidecars=true`, `embedded_model_spec=true`, and `t3`/`s3gen`/`voices`
+namespaces; ~720 MB).
+
+## Quick Start
+
+```bash
+audiocpp_cli --task tts --family loudr \
+    --model models/loudR-1-GGUF/loudr-1-orig.gguf \
+    --text "Hello from loudR." --request-option voice_id=joe --out out.wav
+```
+
+## Request Options (use with `--request-option`)
+
+| Option | Default | Meaning |
+|---|---|---|
+| `voice_id` | `joe` | Built-in voice from the 64 shipped profiles. |
+| `seed` | random | Generation seed. loudR renders are seeded per render (Philox), so the same seed, text and voice reproduce the same speech tokens. |
+| `temperature` | `0.8` | T3 sampling temperature; must be > 0. |
+| `max_tokens` | `255` | Maximum generated speech tokens (the checkpoint's single-window size). Requests are **not** chunked: text that needs more than ~255 tokens (~10 s) is truncated with a warning; long-form chunking is planned. |
+| `language` | `en` | Language tag (`en`, `es`, `de`, `pt`, `fr`, `it`, `pl`, `nl`, `sv`, `da`). |
+
+Sampling follows loudkit's LR-SAMPLER-v1 (repetition penalty 1.2 and min-p 0.05
+come from the checkpoint manifest; the manifest's pause-token exemptions and EOS
+floor are honored). `min_p`/`repetition_penalty` are not exposed as request
+options; they track the manifest defaults.
+
+## Voices
+
+64 built-in profiles, each carrying a speaker embedding, perceiver prompt tokens,
+prompt mel, and flow embedding:
+
+anders, anja, antoine, astrid, beatriz, bram, caio, carmen, clara, colette, daan,
+dante, darkman, dave, diego, elena, elise, emma, erik, ewa, freja, giulia, gosia,
+henri, henry, ines, javier, joe, jonas, joost, julien, kathleen, kerstin, linnea,
+lorenzo, lucy, lukas, marek, margot, matteo, mette, mikkel, miles, nathalie, nils,
+oliver, oscar, paola, pilar, pim, rafael, rasmus, sander, selma, signe, silvia,
+sophie, soren, stefan, thorsten, tiago, tomasz, tugao, zofia.
+
+Voices with shorter prompt profiles (e.g. `emma`: 231 prompt tokens) are padded to
+the model's static conditioning window exactly like loudkit's `frame_windows`, so
+every voice renders with the same 493-token flow row.
+
+## Parity and validation
+
+Validated against loudkit 0.2.0 on CPU (same seed → same output):
+
+- **Text tokens**: 13/13 frontend reference cases (grapheme-BPE, NFKD+lower,
+  wrapped-space collapse, `[SPACE]`/language-tag framing).
+- **T3 logits**: an ONNX-reference harness (`tests/loudr/`) checks every layer's
+  K/hidden states, the prefill logits, and greedy decode steps — max deviation
+  ~3e-4, greedy chains followed (`tests/loudr/t3_parity_cases.json`).
+- **Sampled tokens**: identical to loudkit at the same seed (e.g. 29/29 tokens
+  for a short sentence).
+- **Audio**: flow mel correlation 1.000000; waveform correlation 0.9989–0.9999
+  across three voices and two text lengths (residual is fp16-estimator
+  accumulation order). loudkit's deterministic Philox noise fields (per-stage
+  derived seeds, Box-Muller gaussian fields) are reproduced exactly.
+
+One known upstream variance: loudkit's torch-CPU backend runs T3 in fp16, whose
+logits differ from its fp32 ONNX export by up to ~3.0 — close sampled calls can
+differ between loudkit's own backends. audio.cpp computes T3 in fp32 and matches
+the fp32 ONNX reference exactly.
+
+## Checkpoints
+
+| Model | Source | License |
+|---|---|---|
+| loudR-1 (T3 + S3Gen + 64 voices) | [`loudreader/loudr-1`](https://huggingface.co/loudreader/loudr-1) | Apache-2.0 |
+| loudR-1-turbo | [`loudreader/loudr-1-turbo`](https://huggingface.co/loudreader/loudr-1-turbo) | Apache-2.0 (converter supports it; runtime decode not yet) |

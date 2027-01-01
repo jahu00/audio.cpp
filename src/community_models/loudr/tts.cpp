@@ -5,6 +5,8 @@
 #include "engine/framework/io/json.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <stdexcept>
 
@@ -262,6 +264,16 @@ engine::codecs::s3gen::S3GenInferenceOutputs LoudrTTSComponent::generate(
     }
     if (speech_tokens.empty()) {
         throw std::runtime_error("loudR T3 generated no speech tokens");
+    }
+    if (!t3_outputs.hit_eos &&
+        t3_outputs.predicted_tokens.size() >= static_cast<size_t>(request.max_new_tokens)) {
+        // loudr v1 renders a single 255-token window per request; long-form
+        // chunking (loudkit's stream.joined) is not implemented yet, so text
+        // that needs more tokens is cut off. Warn instead of failing silently.
+        std::fprintf(stderr,
+                     "warning: loudr hit the %lld-token single-window limit; the text may "
+                     "be longer than one window and the audio may be truncated.\n",
+                     static_cast<long long>(request.max_new_tokens));
     }
 
     engine::codecs::s3gen::S3GenConditioning ref;
