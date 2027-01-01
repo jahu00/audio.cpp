@@ -172,10 +172,19 @@ LoudrTTSComponent::LoudrTTSComponent(
             if (const auto * v = sampling->find("max_new_tokens"); v != nullptr) {
                 manifest_defaults_.max_tokens = v->as_i64();
             }
-            if (const auto * silences = sampling->find("silence_token_ids"); silences != nullptr) {
-                for (const auto & item : silences->as_array()) {
-                    manifest_defaults_.silence_token_ids.push_back(static_cast<int32_t>(item.as_i64()));
-                }
+        }
+        // silence_token_ids lives at the manifest top level in both shipped
+        // checkpoints (loudr-1 and loudr-1-turbo); older drafts of this parse
+        // looked under sampling_defaults and silently came up empty, which
+        // dropped the min-p exemption for pause tokens.
+        if (const auto * silences = manifest.find("silence_token_ids"); silences != nullptr) {
+            for (const auto & item : silences->as_array()) {
+                manifest_defaults_.silence_token_ids.push_back(static_cast<int32_t>(item.as_i64()));
+            }
+        } else if (const auto * silences = manifest.find("sampling_defaults");
+                   silences != nullptr && silences->find("silence_token_ids") != nullptr) {
+            for (const auto & item : silences->find("silence_token_ids")->as_array()) {
+                manifest_defaults_.silence_token_ids.push_back(static_cast<int32_t>(item.as_i64()));
             }
         }
         if (const auto * eos = manifest.find("eos_floor"); eos != nullptr) {
@@ -203,6 +212,47 @@ LoudrTTSComponent::LoudrTTSComponent(
     } catch (...) {
         // A malformed manifest must not brick the model; the published defaults
         // above are what every shipped checkpoint carries anyway.
+    }
+
+    // Decode mode (loudkit manifest): loudR-1 ships "single" (or no decode
+    // block) at format_version 1; loudr-1-turbo ships "fusion_mtp2" at
+    // format_version 2. loudkit refuses a mode/weights disagreement in either
+    // direction -- running a turbo checkpoint on the single-token loop yields
+    // fluent speech that does not match the text, which the project treats as
+    // worse than a crash -- so cross-check the manifest against the loaded T3
+    // weights (t3_weights.cpp checks weight presence; the pair loop itself is
+    // selected by the weights, not by this field).
+    {
+        std::string decode_mode = "single";
+        int64_t format_version = 1;
+        try {
+            const auto manifest = assets_->resources.parse_json("manifest");
+            if (const auto * v = manifest.find("format_version"); v != nullptr && v->is_number()) {
+                format_version = v->as_i64();
+            }
+            if (const auto * decode = manifest.find("decode"); decode != nullptr) {
+                decode_mode = engine::io::json::optional_string(*decode, "mode", "single");
+            }
+        } catch (...) {
+            // A manifest we cannot read leaves the defaults; the weight
+            // cross-check below still catches a real disagreement.
+        }
+        const bool weights_fusion = t3_weights_->fusion;
+        if (decode_mode == "fusion_mtp2") {
+            if (format_version != 2) {
+                throw std::runtime_error("loudr: decode.mode fusion_mtp2 requires format_version 2, got " +
+                                         std::to_string(format_version));
+            }
+            if (!weights_fusion) {
+                throw std::runtime_error(
+                    "loudr: manifest declares decode.mode fusion_mtp2 but the package carries no head2/fuse weights");
+            }
+        } else if (decode_mode != "single") {
+            throw std::runtime_error("loudr: unsupported decode.mode '" + decode_mode + "'");
+        } else if (weights_fusion) {
+            throw std::runtime_error(
+                "loudr: package carries fusion_mtp2 weights but the manifest does not declare decode.mode");
+        }
     }
 }
 

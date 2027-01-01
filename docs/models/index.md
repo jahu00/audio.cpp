@@ -900,7 +900,7 @@ Libra-TTS preset-voice synthesis in 16 languages with speaking styles.
 
 ### loudR-1 (`loudr`) - experimental
 
-loudreader's compact multilingual TTS (Apache-2.0): a Llama-style T3 token generator with grouped-query attention, the conditional-flow S3Gen decoder shared with Chatterbox, and a HiFT/NSF vocoder; 64 built-in voices across ten languages. Validated against the loudkit Python reference (flow mel corr 1.000000, waveform corr ≥ 0.999 at the same seed). loudr-1-turbo and voice cloning are not supported yet.
+loudreader's compact multilingual TTS (Apache-2.0): a Llama-style T3 token generator with grouped-query attention, the conditional-flow S3Gen decoder shared with Chatterbox, and a HiFT/NSF vocoder; 64 built-in voices across ten languages. Base and turbo (`fusion_mtp2` two-token decode) variants are both supported. Validated against the loudkit Python reference (flow mel corr 1.000000, waveform corr ≥ 0.999 at the same seed). Voice cloning is not supported yet.
 
 No hosted GGUF package yet — convert [`loudreader/loudr-1`](https://huggingface.co/loudreader/loudr-1) locally with [`tools/gguf/loudr_convert.py`](../../tools/gguf/loudr_convert.py); see [docs/models/loudr.md](loudr.md).
 

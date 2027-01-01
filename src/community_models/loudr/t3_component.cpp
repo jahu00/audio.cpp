@@ -436,6 +436,95 @@ T3InferenceComponent::PreparedInput T3InferenceComponent::prepare_conditioning_i
     return outputs;
 }
 
+namespace {
+
+// Exact (erf) GELU -- torch's nn.GELU() default, which loudkit's fuse MLP
+// uses. Computed in double so the fp32 fuse matmuls around it stay exact.
+double gelu_erf(double x) {
+    return 0.5 * x * (1.0 + std::erf(x * 0.70710678118654752440));
+}
+
+// loudkit generator._pair_second_logits: head2([hidden ; speech_emb(first)]).
+// Plain host-side fp32 matvec (loudkit's ONNX reference upcasts the fp16
+// checkpoint; 8194x2048 is negligible next to a transformer step).
+std::vector<float> fusion_second_logits(
+    const T3InferenceWeights & weights,
+    const std::vector<float> & hidden,
+    int32_t first_token,
+    const std::vector<float> & speech_embedding_weight,
+    int64_t hidden_size) {
+    const int64_t vocab = weights.speech_vocab;
+    std::vector<float> input(static_cast<size_t>(2 * hidden_size), 0.0f);
+    std::copy_n(hidden.data(), static_cast<size_t>(hidden_size), input.data());
+    std::copy_n(
+        speech_embedding_weight.data() + static_cast<ptrdiff_t>(first_token * hidden_size),
+        static_cast<size_t>(hidden_size),
+        input.data() + static_cast<size_t>(hidden_size));
+    std::vector<float> logits(static_cast<size_t>(vocab), 0.0f);
+    for (int64_t row = 0; row < vocab; ++row) {
+        const float * w = weights.head2_weight.data() + static_cast<ptrdiff_t>(row * input.size());
+        float sum = 0.0f;
+        for (int64_t i = 0; i < static_cast<int64_t>(input.size()); ++i) {
+            sum += w[i] * input[static_cast<size_t>(i)];
+        }
+        logits[static_cast<size_t>(row)] = sum;
+    }
+    return logits;
+}
+
+// loudkit generator._pair_slot_embed: 0.5*(ea+eb) + fuse([ea;eb]) + learned
+// position. fuse = Linear(2*hidden, hidden) -> GELU -> Linear(hidden, hidden).
+std::vector<float> fusion_pair_slot(
+    const T3InferenceWeights & weights,
+    int32_t first_token,
+    int32_t second_token,
+    int64_t learned_position,
+    const std::vector<float> & speech_embedding_weight,
+    const std::vector<float> & speech_position_weight,
+    int64_t hidden_size) {
+    const int64_t concat_size = 2 * hidden_size;
+    std::vector<float> concat(static_cast<size_t>(concat_size), 0.0f);
+    std::copy_n(
+        speech_embedding_weight.data() + static_cast<ptrdiff_t>(first_token * hidden_size),
+        static_cast<size_t>(hidden_size),
+        concat.data());
+    std::copy_n(
+        speech_embedding_weight.data() + static_cast<ptrdiff_t>(second_token * hidden_size),
+        static_cast<size_t>(hidden_size),
+        concat.data() + static_cast<size_t>(hidden_size));
+
+    std::vector<float> mid(static_cast<size_t>(hidden_size), 0.0f);
+    for (int64_t row = 0; row < hidden_size; ++row) {
+        const float * w = weights.fuse0_weight.data() + static_cast<ptrdiff_t>(row * concat_size);
+        float sum = weights.fuse0_bias[static_cast<size_t>(row)];
+        for (int64_t i = 0; i < concat_size; ++i) {
+            sum += w[i] * concat[static_cast<size_t>(i)];
+        }
+        mid[static_cast<size_t>(row)] = static_cast<float>(gelu_erf(static_cast<double>(sum)));
+    }
+
+    std::vector<float> slot(static_cast<size_t>(hidden_size), 0.0f);
+    for (int64_t row = 0; row < hidden_size; ++row) {
+        const float * w = weights.fuse2_weight.data() + static_cast<ptrdiff_t>(row * hidden_size);
+        float sum = weights.fuse2_bias[static_cast<size_t>(row)];
+        for (int64_t i = 0; i < hidden_size; ++i) {
+            sum += w[i] * mid[static_cast<size_t>(i)];
+        }
+        slot[static_cast<size_t>(row)] = sum;
+    }
+
+    const float * ea = speech_embedding_weight.data() + static_cast<ptrdiff_t>(first_token * hidden_size);
+    const float * eb = speech_embedding_weight.data() + static_cast<ptrdiff_t>(second_token * hidden_size);
+    const float * pos = speech_position_weight.data() + static_cast<ptrdiff_t>(learned_position * hidden_size);
+    for (int64_t i = 0; i < hidden_size; ++i) {
+        slot[static_cast<size_t>(i)] =
+            0.5f * (ea[i] + eb[i]) + slot[static_cast<size_t>(i)] + pos[i];
+    }
+    return slot;
+}
+
+}  // namespace
+
 T3GenerateOutputs T3InferenceComponent::generate_speech_tokens(const T3GenerateRequest & request) const {
     constexpr int32_t kStartSpeechToken = 6561;
     constexpr int32_t kStopSpeechToken = 6562;
@@ -446,6 +535,16 @@ T3GenerateOutputs T3InferenceComponent::generate_speech_tokens(const T3GenerateR
     const int64_t speech_vocab = weights_->speech_vocab;
     const int64_t num_heads = weights_->num_heads;
     const bool use_cfg = request.guidance_scale > 0.0f;
+    // fusion_mtp2 (loudr-1-turbo): two tokens per forward. loudR runs
+    // single-path (no CFG), and the pair loop carries one slot per pair, so
+    // an odd token carry-over cannot be represented.
+    const bool fused = weights_->fusion;
+    if (fused && use_cfg) {
+        throw std::runtime_error("loudr fusion_mtp2 decode does not support CFG");
+    }
+    if (fused && !request.initial_speech_tokens.empty()) {
+        throw std::runtime_error("loudr fusion_mtp2 decode does not support speech prefixes");
+    }
     const int64_t batch = use_cfg ? 2 : 1;
     TorchMt19937 rng(request.seed);
 
@@ -588,11 +687,14 @@ T3GenerateOutputs T3InferenceComponent::generate_speech_tokens(const T3GenerateR
                 backend_config,
                 *weights_);
         }
-        prefill_output = prefill_runner->run(sequence_embeddings, prefix_cache.cache);
+        prefill_output = prefill_runner->run(sequence_embeddings, prefix_cache.cache, /*read_layer_hiddens=*/false, fused);
     }
     outputs.prefill_runner_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - step_started).count();
     last_logits = std::move(prefill_output.logits);
+    // head2 reads the pair's hidden state; keep the prefill's last-row hidden
+    // when the checkpoint decodes pairs.
+    std::vector<float> last_hidden = fused ? std::move(prefill_output.hidden_last) : std::vector<float>();
     const int64_t prefill_cache_steps = total_length + 1;
     const int64_t max_decode_cache_steps = prefill_cache_steps + request.max_new_tokens;
     const int64_t initial_decode_cache_steps =
@@ -610,15 +712,12 @@ T3GenerateOutputs T3InferenceComponent::generate_speech_tokens(const T3GenerateR
     std::vector<float> sampling_probs;
     std::vector<size_t> sampling_order;
     std::vector<uint8_t> sampling_mask;
-    for (int64_t step = 0; step < request.max_new_tokens; ++step) {
-        std::copy_n(last_logits.data(), speech_vocab, logits.data());
-        if (use_cfg) {
-            for (int64_t i = 0; i < speech_vocab; ++i) {
-                const float cond = last_logits[static_cast<size_t>(i)];
-                const float uncond = last_logits[static_cast<size_t>(speech_vocab + i)];
-                logits[static_cast<size_t>(i)] = cond + request.guidance_scale * (cond - uncond);
-            }
-        }
+    // One draw: LR-SAMPLER-v1 when sampling, penalty+argmax otherwise. The
+    // greedy path scales `step_logits` in place; the sampling path leaves it
+    // untouched. `generated_ids` must already contain every token drawn so
+    // far -- loudkit's _draw appends before the next draw, so the repetition
+    // penalty and the Philox step (the token's index) both see it.
+    auto draw_from = [&](std::vector<float> & step_logits) -> int32_t {
         auto sampling_started = std::chrono::steady_clock::now();
         int32_t next_token = 0;
         if (request.do_sample) {
@@ -635,51 +734,118 @@ T3GenerateOutputs T3InferenceComponent::generate_speech_tokens(const T3GenerateR
             sampling_params.stop_token = kStopSpeechToken;
             sampling_params.eos_floor = request.eos_floor;
             sampling_params.seed = request.seed;
-            next_token = components::loudr_sample(logits, generated_ids, sampling_params);
+            next_token = components::loudr_sample(step_logits, generated_ids, sampling_params);
         } else {
-            apply_repetition_penalty_in_place(logits, generated_ids, request.repetition_penalty, sampling_mask);
+            apply_repetition_penalty_in_place(step_logits, generated_ids, request.repetition_penalty, sampling_mask);
             if (request.temperature != 1.0f) {
-                for (float & value : logits) {
+                for (float & value : step_logits) {
                     value /= request.temperature;
                 }
             }
-            next_token = sample_from_logits(logits, false, rng);
+            next_token = sample_from_logits(step_logits, false, rng);
         }
         outputs.sampling_ms += std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - sampling_started).count();
-        generated_ids.push_back(next_token);
+        return next_token;
+    };
 
-        if (request.stop_on_eos && next_token == kStopSpeechToken) {
-            outputs.hit_eos = true;
-            break;
-        }
-        auto next_embed_started = std::chrono::steady_clock::now();
-        std::vector<float> next_embed(static_cast<size_t>(batch * hidden_size), 0.0f);
-        for (int64_t batch_index = 0; batch_index < batch; ++batch_index) {
-            const float * token_emb = speech_embedding_weight.data() + static_cast<ptrdiff_t>(next_token * hidden_size);
-            const float * pos_emb = speech_position_weight.data() + static_cast<ptrdiff_t>(step + 1) * hidden_size;
-            float * dst = next_embed.data() + static_cast<ptrdiff_t>(batch_index * hidden_size);
-            for (int64_t i = 0; i < hidden_size; ++i) {
-                dst[i] = token_emb[i] + pos_emb[i];
+    if (fused) {
+        // loudkit generator._generate_fused: two tokens per forward. From the
+        // pair's hidden state: first = speech_head(hidden), second =
+        // head2([hidden ; e(first)]); the pair then shares one KV slot
+        // 0.5*(ea+eb) + fuse([ea;eb]) at the pair's learned position, and
+        // rope positions advance once per pair. Either head may draw the
+        // stop token -- when the first does, the second is not drawn at all,
+        // so an odd token count is a normal end.
+        const int64_t token_budget = static_cast<int64_t>(request.initial_speech_tokens.size()) + request.max_new_tokens;
+        int64_t pair = 0;
+        while (static_cast<int64_t>(generated_ids.size()) < token_budget) {
+            std::copy_n(last_logits.data(), speech_vocab, logits.data());
+            const int32_t first = draw_from(logits);
+            generated_ids.push_back(first);
+            if (request.stop_on_eos && first == kStopSpeechToken) {
+                outputs.hit_eos = true;
+                break;
             }
-        }
-        outputs.next_embed_ms += std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - next_embed_started).count();
-        step_started = std::chrono::steady_clock::now();
-        if (runner->valid_steps() >= runner->cache_capacity_steps()) {
-            const int64_t next_capacity = std::min<int64_t>(
-                max_decode_cache_steps,
-                runner->cache_capacity_steps() + kDecodeCapacityChunk);
-            auto cache_state = runner->export_state_from_device();
-            {
-                std::lock_guard<std::mutex> lock(state_->mutex);
-                runner = state_->get_runner(batch, next_capacity, backend_config, *weights_);
+            if (static_cast<int64_t>(generated_ids.size()) >= token_budget) {
+                break;
             }
-            runner->import_state(cache_state);
+            std::vector<float> second_logits = fusion_second_logits(
+                *weights_, last_hidden, first, speech_embedding_weight, hidden_size);
+            const int32_t second = draw_from(second_logits);
+            generated_ids.push_back(second);
+            if (request.stop_on_eos && second == kStopSpeechToken) {
+                outputs.hit_eos = true;
+                break;
+            }
+            const auto slot = fusion_pair_slot(
+                *weights_,
+                first,
+                second,
+                /*learned_position=*/pair + 1,
+                speech_embedding_weight,
+                speech_position_weight,
+                hidden_size);
+            if (runner->valid_steps() >= runner->cache_capacity_steps()) {
+                const int64_t next_capacity = std::min<int64_t>(
+                    max_decode_cache_steps,
+                    runner->cache_capacity_steps() + kDecodeCapacityChunk);
+                auto cache_state = runner->export_state_from_device();
+                {
+                    std::lock_guard<std::mutex> lock(state_->mutex);
+                    runner = state_->get_runner(batch, next_capacity, backend_config, *weights_);
+                }
+                runner->import_state(cache_state);
+            }
+            last_logits = runner->step(slot, total_length + 1 + pair);
+            last_hidden = runner->read_hidden();
+            ++pair;
         }
-        last_logits = runner->step(next_embed, total_length + 1 + step);
-        outputs.decode_runner_ms += std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - step_started).count();
+    } else {
+        for (int64_t step = 0; step < request.max_new_tokens; ++step) {
+            std::copy_n(last_logits.data(), speech_vocab, logits.data());
+            if (use_cfg) {
+                for (int64_t i = 0; i < speech_vocab; ++i) {
+                    const float cond = last_logits[static_cast<size_t>(i)];
+                    const float uncond = last_logits[static_cast<size_t>(speech_vocab + i)];
+                    logits[static_cast<size_t>(i)] = cond + request.guidance_scale * (cond - uncond);
+                }
+            }
+            const int32_t next_token = draw_from(logits);
+            generated_ids.push_back(next_token);
+
+            if (request.stop_on_eos && next_token == kStopSpeechToken) {
+                outputs.hit_eos = true;
+                break;
+            }
+            auto next_embed_started = std::chrono::steady_clock::now();
+            std::vector<float> next_embed(static_cast<size_t>(batch * hidden_size), 0.0f);
+            for (int64_t batch_index = 0; batch_index < batch; ++batch_index) {
+                const float * token_emb = speech_embedding_weight.data() + static_cast<ptrdiff_t>(next_token * hidden_size);
+                const float * pos_emb = speech_position_weight.data() + static_cast<ptrdiff_t>(step + 1) * hidden_size;
+                float * dst = next_embed.data() + static_cast<ptrdiff_t>(batch_index * hidden_size);
+                for (int64_t i = 0; i < hidden_size; ++i) {
+                    dst[i] = token_emb[i] + pos_emb[i];
+                }
+            }
+            outputs.next_embed_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - next_embed_started).count();
+            step_started = std::chrono::steady_clock::now();
+            if (runner->valid_steps() >= runner->cache_capacity_steps()) {
+                const int64_t next_capacity = std::min<int64_t>(
+                    max_decode_cache_steps,
+                    runner->cache_capacity_steps() + kDecodeCapacityChunk);
+                auto cache_state = runner->export_state_from_device();
+                {
+                    std::lock_guard<std::mutex> lock(state_->mutex);
+                    runner = state_->get_runner(batch, next_capacity, backend_config, *weights_);
+                }
+                runner->import_state(cache_state);
+            }
+            last_logits = runner->step(next_embed, total_length + 1 + step);
+            outputs.decode_runner_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - step_started).count();
+        }
     }
 
     const size_t initial_count = request.initial_speech_tokens.size();

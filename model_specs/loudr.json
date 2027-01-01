@@ -108,6 +108,24 @@
         "loudR-1-GGUF/loudr-1-orig.gguf"
       ],
       "strip_prefix": "loudR-1-GGUF"
+    },
+    {
+      "id": "loudr_turbo_orig",
+      "display_name": "loudR-1 Turbo Original-Dtype GGUF",
+      "default": false,
+      "format": "gguf",
+      "precision": "orig",
+      "download": {
+        "kind": "huggingface_snapshot",
+        "repo": "loudreader/loudr-1-turbo",
+        "revision": "main",
+        "gated": false
+      },
+      "target_directory": "loudR-1-Turbo-GGUF",
+      "files": [
+        "loudR-1-Turbo-GGUF/loudr-1-turbo-orig.gguf"
+      ],
+      "strip_prefix": "loudR-1-Turbo-GGUF"
     }
   ],
   "dependencies": [],

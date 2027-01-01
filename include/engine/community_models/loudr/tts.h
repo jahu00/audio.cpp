@@ -53,6 +53,14 @@ public:
         return voice_ids_;
     }
 
+    // Manifest-derived defaults (sampling law, flow steps, silence tokens):
+    // the session layers request options on top of these, so every checkpoint
+    // runs with its own published values (loudr-1-turbo differs: one flow
+    // step instead of two).
+    const LoudrGenerateConfig & manifest_defaults() const noexcept {
+        return manifest_defaults_;
+    }
+
 private:
     const LoudrVoiceProfile & voice(const std::string & voice_id) const;
 

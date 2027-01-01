@@ -67,6 +67,18 @@ struct T3InferenceWeights {
     engine::core::TensorValue rope_factors_tensor;
     T3GraphWeight text_head_weight;
     T3GraphWeight speech_head_weight;
+    // fusion_mtp2 (loudr-1-turbo): the pair's second head and the fuse MLP
+    // that builds the pair's shared slot. loudkit computes both host-side in
+    // fp32 (its ONNX reference upcasts the fp16 checkpoint), so these are
+    // plain f32 vectors rather than graph tensors. Present only when the
+    // checkpoint carries them (manifest decode.mode "fusion_mtp2"); tts.cpp
+    // cross-checks the mode against these weights in both directions.
+    bool fusion = false;
+    std::vector<float> head2_weight;  // [speech_vocab, 2 * hidden_size]
+    std::vector<float> fuse0_weight;  // [hidden_size, 2 * hidden_size]
+    std::vector<float> fuse0_bias;    // [hidden_size]
+    std::vector<float> fuse2_weight;  // [hidden_size, hidden_size]
+    std::vector<float> fuse2_bias;    // [hidden_size]
     std::vector<TransformerLayer> layers;
     const engine::core::ExecutionContext * execution_context = nullptr;
     std::shared_ptr<engine::core::BackendWeightStore> store;

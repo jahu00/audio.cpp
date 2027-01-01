@@ -1068,6 +1068,10 @@ struct T3PrefillBackendOutput {
     T3BackendCacheState cache;
     // Parity-probe readback: per-layer hidden states (batch * seq * hidden).
     std::vector<std::vector<float>> layer_hiddens;
+    // fusion_mtp2 (loudr-1-turbo): the final RMSNorm output at the last row
+    // per batch element (batch * hidden_size) -- head2's input. Only read
+    // when the caller asks for it.
+    std::vector<float> hidden_last;
 };
 
 class T3PrefillBackendRunner {
@@ -1256,7 +1260,8 @@ public:
     T3PrefillBackendOutput run(
         const std::vector<float> & input_hidden,
         const T3BackendCacheState & prefix_state,
-        bool read_layer_hiddens = false) {
+        bool read_layer_hiddens = false,
+        bool read_last_hidden = false) {
         if (static_cast<int64_t>(input_hidden.size()) != batch_ * seq_len_ * hidden_size_) {
             throw std::runtime_error("T3 prefill runner input size mismatch");
         }
@@ -1302,6 +1307,20 @@ public:
             out.layer_hiddens.reserve(layer_hidden_tensors_.size());
             for (const auto & layer_hidden : layer_hidden_tensors_) {
                 out.layer_hiddens.push_back(core::read_tensor_f32(layer_hidden.tensor));
+            }
+        }
+        if (read_last_hidden) {
+            // hidden_out_ feeds logits_out_, so the graph computes it; gather
+            // the last row of every batch element.
+            const auto all_hidden = core::read_tensor_f32(hidden_out_.tensor);
+            out.hidden_last.resize(static_cast<size_t>(batch_ * hidden_size_));
+            for (int64_t batch_index = 0; batch_index < batch_; ++batch_index) {
+                const size_t src = static_cast<size_t>(
+                    (batch_index * seq_len_ + (seq_len_ - 1)) * hidden_size_);
+                std::copy_n(
+                    all_hidden.data() + static_cast<std::ptrdiff_t>(src),
+                    static_cast<size_t>(hidden_size_),
+                    out.hidden_last.data() + static_cast<size_t>(batch_index * hidden_size_));
             }
         }
         out.cache.batch = batch_;

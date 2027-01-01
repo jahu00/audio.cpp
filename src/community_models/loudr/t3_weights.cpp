@@ -206,6 +206,27 @@ std::shared_ptr<const T3InferenceWeights> load_t3_inference_weights(
         graph_weight_storage_type,
         source.require_metadata("speech_head.weight").shape,
         load_reference_f32_graph_weights);
+    // fusion_mtp2 (loudr-1-turbo): head2 + the fuse MLP. loudkit builds these
+    // only when the manifest declares decode.mode "fusion_mtp2", and treats a
+    // mode/weights disagreement as a load error in either direction; the
+    // manifest cross-check lives in tts.cpp, the weight-presence check here.
+    const bool has_head2 = source.has_tensor("head2.weight");
+    const bool has_fuse = source.has_tensor("fuse.0.weight");
+    if (has_head2 != has_fuse) {
+        throw std::runtime_error(
+            "loudr T3 checkpoint mixes fusion_mtp2 weights: head2 and fuse must ship together");
+    }
+    weights->fusion = has_head2;
+    if (has_head2) {
+        weights->head2_weight =
+            source.require_f32("head2.weight", {weights->speech_vocab, 2 * weights->hidden_size});
+        weights->fuse0_weight =
+            source.require_f32("fuse.0.weight", {weights->hidden_size, 2 * weights->hidden_size});
+        weights->fuse0_bias = source.require_f32("fuse.0.bias", {weights->hidden_size});
+        weights->fuse2_weight =
+            source.require_f32("fuse.2.weight", {weights->hidden_size, weights->hidden_size});
+        weights->fuse2_bias = source.require_f32("fuse.2.bias", {weights->hidden_size});
+    }
     // Layer count and per-layer shapes come from the checkpoint: loudR-1 carries 16
     // layers (the base Chatterbox model this was derived from carries 30), and its MLP
     // intermediate size is 2100 rather than 4096.

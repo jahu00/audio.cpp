@@ -9,14 +9,13 @@ voice/speaker conditioning), a **conditional-flow-matching S3Gen** decoder
 vocoder. It ships 64 built-in voice profiles across ten languages
 (en, es, de, pt, fr, it, pl, nl, sv, da).
 
-**Status: experimental.** The base loudr-1 model loads and generates audio end to
-end, validated bit-close against the loudkit Python reference (see
+**Status: experimental.** Both the loudr-1 base model and loudr-1-turbo
+(`fusion_mtp2` two-token decode) load and generate audio end to end, validated
+bit-close against the loudkit Python reference (see
 [Parity](#parity-and-validation) below). This family lives under `community_models`
 rather than the core model tree because it does not yet carry the CUDA/Vulkan/Metal
 runtime test coverage core models have. Not yet supported:
 
-- **loudr-1-turbo** (`fusion_mtp2` two-token decode) — planned; the base model's
-  single-token loop refuses turbo checkpoints rather than mis-decoding them.
 - **Voice cloning** via reference audio — the 64 shipped voice profiles are the
   only voices; a cloning request fails with a clear error.
 - **Streaming** — offline synthesis only.
@@ -66,6 +65,12 @@ python3 tools/gguf/loudr_convert.py \
 Verify with `build/debug/bin/audiocpp_gguf --inspect models/loudR-1-GGUF/loudr-1-orig.gguf`
 (expect `embedded_sidecars=true`, `embedded_model_spec=true`, and `t3`/`s3gen`/`voices`
 namespaces; ~720 MB).
+
+For loudr-1-turbo, download `loudreader/loudr-1-turbo` and pass its directory:
+the converter picks the turbo checkpoint by name, and the runtime selects the
+`fusion_mtp2` pair loop from the embedded manifest (`decode.mode`,
+`format_version 2`); a mode/weights mismatch is refused at load time in either
+direction.
 
 ## Quick Start
 
@@ -121,6 +126,15 @@ Validated against loudkit 0.2.0 on CPU (same seed → same output):
   across three voices and two text lengths (residual is fp16-estimator
   accumulation order). loudkit's deterministic Philox noise fields (per-stage
   derived seeds, Box-Muller gaussian fields) are reproduced exactly.
+- **loudr-1-turbo** (`fusion_mtp2`): identical token streams to loudkit —
+  77/77 tokens (39 decode pairs) for a single-sentence emma case, exercising
+  the pair invariants (one position per pair, either head may stop, sampler
+  step counts tokens) plus the `head2`/`fuse` slot arithmetic (head2 logits
+  match the ONNX `t3_head2` graph to ~1e-4). Waveform correlation 0.9999
+  against loudkit's fp32 reference. One caveat: loudkit's engine splits
+  multi-sentence text into per-sentence windows with per-chunk seeds before
+  decoding, while audio.cpp v1 renders a single window — multi-sentence input
+  will not match loudkit's joined output until long-form chunking lands.
 
 One known upstream variance: loudkit's torch-CPU backend runs T3 in fp16, whose
 logits differ from its fp32 ONNX export by up to ~3.0 — close sampled calls can
@@ -132,4 +146,4 @@ the fp32 ONNX reference exactly.
 | Model | Source | License |
 |---|---|---|
 | loudR-1 (T3 + S3Gen + 64 voices) | [`loudreader/loudr-1`](https://huggingface.co/loudreader/loudr-1) | Apache-2.0 |
-| loudR-1-turbo | [`loudreader/loudr-1-turbo`](https://huggingface.co/loudreader/loudr-1-turbo) | Apache-2.0 (converter supports it; runtime decode not yet) |
+| loudR-1-turbo | [`loudreader/loudr-1-turbo`](https://huggingface.co/loudreader/loudr-1-turbo) | Apache-2.0 (supported: `fusion_mtp2` pair decode) |

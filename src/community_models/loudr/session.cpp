@@ -91,10 +91,9 @@ runtime::TaskResult LoudrSession::run(const runtime::TaskRequest & request) {
     if (!request.text_input.has_value() || request.text_input->text.empty()) {
         throw std::runtime_error("loudR run requires text input");
     }
-    const LoudrGenerateConfig defaults;
     // Manifest-derived defaults live on the component; the session only layers
     // request options on the published checkpoint values.
-    const auto config = make_generate_config(request.options, defaults);
+    const auto config = make_generate_config(request.options, component_->manifest_defaults());
     const std::string voice_id = option_or(request.options, "voice_id", "joe");
     const std::string language = option_or(request.options, "language", "en");
 
