@@ -3375,6 +3375,23 @@ audiocpp_add_model(chatterbox_turbo
         engine::community_models::chatterbox_turbo::make_chatterbox_turbo_loader
 )
 
+audiocpp_add_model(loudr
+    SOURCES
+        src/community_models/loudr/components/component_weights.cpp
+        src/community_models/loudr/t3_weights.cpp
+        src/community_models/loudr/t3_component.cpp
+        src/community_models/loudr/text_tokenizer.cpp
+        src/community_models/loudr/voices.cpp
+        src/community_models/loudr/assets.cpp
+        src/community_models/loudr/loader.cpp
+        src/community_models/loudr/session.cpp
+        src/community_models/loudr/tts.cpp
+    INCLUDES
+        engine/community_models/loudr/loader.h
+    LOADERS
+        engine::community_models::loudr::make_loudr_loader
+)
+
 audiocpp_add_model(ace_step
     SOURCES
         src/models/ace_step/assets.cpp
