@@ -1,0 +1,6 @@
+{
+ "cases": [
+  {"name": "hello_joe", "text": "Hello there.", "lang": "en", "voice": "joe", "steps": 8},
+  {"name": "long_emma", "text": "The quick brown fox jumps over the lazy dog. She sells seashells by the seashore, and the seashells she sells are surely seashells.", "lang": "en", "voice": "emma", "steps": 8}
+ ]
+}

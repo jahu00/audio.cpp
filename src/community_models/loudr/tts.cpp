@@ -274,17 +274,27 @@ engine::codecs::s3gen::S3GenInferenceOutputs LoudrTTSComponent::generate(
     int64_t real_speech_tokens = static_cast<int64_t>(speech_tokens.size());
     if (static_window_length_ > 0) {
         const int64_t full_prompt = static_cast<int64_t>(profile.prompt_tokens.size());
-        const int64_t prompt_count =
-            std::min(static_prompt_tokens_ > 0 ? static_prompt_tokens_ : full_prompt, full_prompt);
+        // loudkit frame_windows: the prompt is always static_prompt_tokens
+        // long - profiles shorter than that are padded with pad_token_id -
+        // and the prompt mel is cut to (and zero-padded up to) that token
+        // length. Voices with shorter profiles (e.g. emma: 231 tokens) must
+        // not shorten the row, or the prior field width and the mel cut move.
+        const int64_t target_prompt =
+            static_prompt_tokens_ > 0 ? static_prompt_tokens_ : full_prompt;
+        const int64_t keep = std::min(full_prompt, target_prompt);
         ref.prompt_tokens.assign(profile.prompt_tokens.begin(),
-                                 profile.prompt_tokens.begin() + prompt_count);
-        ref.prompt_token_count = prompt_count;
-        const int64_t prompt_feat_frames =
-            std::min(profile.prompt_mel_frames, 2 * prompt_count);
+                                 profile.prompt_tokens.begin() + keep);
+        ref.prompt_tokens.resize(
+            static_cast<size_t>(target_prompt), static_cast<size_t>(pad_token_id_));
+        ref.prompt_token_count = target_prompt;
+        const int64_t prompt_region_frames = 2 * target_prompt;
+        const int64_t mel_frames = std::min(profile.prompt_mel_frames, prompt_region_frames);
         ref.prompt_feat.assign(
             profile.prompt_mel.begin(),
-            profile.prompt_mel.begin() + static_cast<ptrdiff_t>(prompt_feat_frames) * profile.prompt_mel_dims);
-        ref.prompt_feat_frames = prompt_feat_frames;
+            profile.prompt_mel.begin() + static_cast<ptrdiff_t>(mel_frames) * profile.prompt_mel_dims);
+        ref.prompt_feat.resize(
+            static_cast<size_t>(prompt_region_frames) * profile.prompt_mel_dims, 0.0f);
+        ref.prompt_feat_frames = prompt_region_frames;
         if (static_cast<int64_t>(flow_speech_tokens.size()) < static_window_length_) {
             flow_speech_tokens.resize(static_cast<size_t>(static_window_length_),
                                       static_cast<size_t>(pad_token_id_));

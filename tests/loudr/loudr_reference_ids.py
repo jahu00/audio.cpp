@@ -30,6 +30,11 @@ CASES = [
     ("Człowiek rzekł: to jest zażółcona gęś.", "pl"),
     ("  leading and   trailing   spaces  ", "en"),
     ("Umlauts: ä ö ü ß and accents: é è ñ", "en"),
+    (
+        "The quick brown fox jumps over the lazy dog. She sells seashells "
+        "by the seashore, and the seashells she sells are surely seashells.",
+        "en",
+    ),
 ]
 
 
