@@ -1,0 +1,132 @@
+{
+  "schema_version": 1,
+  "family": "loudr",
+  "display_name": "loudR-1",
+  "description": "loudR-1 is a compact multilingual voice-cloning TTS model (24 kHz, 25 Hz speech tokens) from the loudreader/loudkit project: a Llama-style T3 token generator, a conditional-flow-matching S3Gen decoder, and a HiFT/NSF vocoder. Ships 64 built-in voices across ten languages; voice cloning via reference audio is planned. Apache-2.0.",
+  "category": "tts",
+  "status": "experimental",
+  "tasks": [
+    "tts"
+  ],
+  "modes": [
+    "offline"
+  ],
+  "languages": [
+    "en",
+    "es",
+    "de",
+    "pt",
+    "fr",
+    "it",
+    "pl",
+    "nl",
+    "sv",
+    "da"
+  ],
+  "runtime": {
+    "tags": [
+      "gguf"
+    ]
+  },
+  "capabilities": {
+    "tts": [
+      "built_in_voices",
+      "long_form"
+    ]
+  },
+  "options": {
+    "request": [
+      {
+        "name": "voice_id",
+        "type": "enum",
+        "values": [
+          "anders", "anja", "antoine", "astrid", "beatriz", "bram", "caio", "carmen",
+          "clara", "colette", "daan", "dante", "darkman", "dave", "diego", "elena",
+          "elise", "emma", "erik", "ewa", "freja", "giulia", "gosia", "henri",
+          "henry", "ines", "javier", "joe", "jonas", "joost", "julien", "kathleen",
+          "kerstin", "linnea", "lorenzo", "lucy", "lukas", "marek", "margot",
+          "matteo", "mette", "mikkel", "miles", "nathalie", "nils", "oliver",
+          "oscar", "paola", "pilar", "pim", "rafael", "rasmus", "sander", "selma",
+          "signe", "silvia", "sophie", "soren", "stefan", "thorsten", "tiago",
+          "tomasz", "tugao", "zofia"
+        ],
+        "description": "Built-in voice ID from the shipped loudR-1 voice profiles.",
+        "required": false,
+        "default": "joe"
+      },
+      {
+        "name": "seed",
+        "type": "int",
+        "description": "RNG seed for this request; omitted requests choose a fresh random seed. loudR renders are seeded per render (Philox), so the same seed and text reproduce the same speech tokens.",
+        "required": false,
+        "min": 0
+      },
+      {
+        "name": "temperature",
+        "type": "float",
+        "description": "T3 sampling temperature; must be > 0. Default is the checkpoint's 0.8.",
+        "required": false,
+        "min": 0.0,
+        "default": 0.8
+      },
+      {
+        "name": "max_tokens",
+        "type": "int",
+        "description": "Maximum generated speech tokens for the current chunk; default 255 (the checkpoint's chunk budget).",
+        "required": false,
+        "min": 1,
+        "default": 255
+      }
+    ],
+    "session": [
+      {
+        "name": "weight_type",
+        "type": "enum",
+        "values": ["native", "f32", "f16", "q8_0"],
+        "description": "Weight storage type for T3 and S3Gen graphs; defaults to the package's native storage. The S3Gen mel2wav HiFT source and flow encoder keep float32 regardless (per the upstream dtype rationale).",
+        "required": false
+      }
+    ]
+  },
+  "packages": [
+    {
+      "id": "loudr_orig",
+      "display_name": "loudR-1 Original-Dtype GGUF",
+      "default": true,
+      "format": "gguf",
+      "precision": "orig",
+      "target_directory": "loudR-1-GGUF",
+      "files": [
+        "loudR-1-GGUF/loudr-1-orig.gguf"
+      ],
+      "strip_prefix": "loudR-1-GGUF"
+    }
+  ],
+  "sources": [
+    {
+      "format": "gguf",
+      "roots": {
+        "model": ".",
+        "weights": "$gguf"
+      },
+      "files": {
+        "tokenizer_json": "model:tokenizer.json",
+        "manifest": "model:loudr_manifest.json"
+      },
+      "tensors": {
+        "t3": {
+          "source": "weights:",
+          "prefix": "t3"
+        },
+        "s3gen": {
+          "source": "weights:",
+          "prefix": "s3gen"
+        },
+        "voices": {
+          "source": "weights:",
+          "prefix": "voices"
+        }
+      }
+    }
+  ]
+}
