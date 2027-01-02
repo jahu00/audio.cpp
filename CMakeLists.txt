@@ -3404,6 +3404,13 @@ add_executable(loudr_chunking EXCLUDE_FROM_ALL
     tests/loudr/loudr_chunking_main.cpp
     src/community_models/loudr/components/loudr_chunking.cpp)
 target_include_directories(loudr_chunking PRIVATE src/community_models/loudr)
+# Number-grammar port harness: diffed against loudkit's frontend.numbers.
+add_executable(loudr_numbers EXCLUDE_FROM_ALL
+    tests/loudr/loudr_numbers_main.cpp
+    src/community_models/loudr/components/loudr_chunking.cpp
+    src/community_models/loudr/components/loudr_numbers.cpp)
+target_include_directories(loudr_numbers PRIVATE src/community_models/loudr)
+target_link_libraries(loudr_numbers PRIVATE engine_runtime utf8proc_vendor)
 
 audiocpp_add_model(ace_step
     SOURCES
