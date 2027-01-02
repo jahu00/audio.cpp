@@ -9,7 +9,8 @@
     "tts"
   ],
   "modes": [
-    "offline"
+    "offline",
+    "streaming"
   ],
   "languages": [
     "en",

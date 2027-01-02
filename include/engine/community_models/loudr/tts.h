@@ -8,6 +8,7 @@
 #include "engine/community_models/loudr/voices.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -62,11 +63,16 @@ public:
     // Out-of-line: the funnel tables are an incomplete type in this header.
     ~LoudrTTSComponent();
 
+    // Renders the whole request. `window_sink`, when given, is called once
+    // per rendered window with its edge-faded samples as the render completes
+    // (loudkit's stream granularity); the returned waveform is the same bytes
+    // the sink's events concatenate to.
     engine::codecs::s3gen::S3GenInferenceOutputs generate(
         const std::string & text,
         const std::string & language,
         const std::string & voice_id,
-        const LoudrGenerateConfig & config) const;
+        const LoudrGenerateConfig & config,
+        const std::function<void(const std::vector<float> &)> & window_sink = {}) const;
 
     const std::vector<std::string> & voice_ids() const noexcept {
         return voice_ids_;

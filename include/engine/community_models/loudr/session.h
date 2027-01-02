@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/framework/runtime/session_base.h"
+#include "engine/framework/runtime/streaming_tts_session.h"
 #include "engine/community_models/loudr/assets.h"
 #include "engine/community_models/loudr/tts.h"
 
@@ -9,9 +10,14 @@
 
 namespace engine::community_models::loudr {
 
+// Offline joins every rendered window before returning; streaming publishes
+// each edge-faded window as its render completes (loudkit's stream: one Result
+// per window, concatenated joins are the same bytes), so a long passage starts
+// playing after its first window instead of after the last one.
 class LoudrSession final
     : public runtime::RuntimeSessionBase
-    , public runtime::IOfflineVoiceTaskSession {
+    , public runtime::IOfflineVoiceTaskSession
+    , public runtime::StreamingTtsSessionBase {
 public:
     LoudrSession(
         runtime::TaskSpec task,
@@ -26,6 +32,10 @@ public:
     runtime::TaskResult run(const runtime::TaskRequest & request) override;
 
 private:
+    runtime::TaskResult generate_stream(const runtime::TaskRequest & request) override;
+    void reset_stream_state() override;
+    runtime::TaskResult synthesize(const runtime::TaskRequest & request, bool streaming);
+
     runtime::TaskSpec task_;
     std::shared_ptr<const LoudrAssets> assets_;
     std::unique_ptr<LoudrTTSComponent> component_;

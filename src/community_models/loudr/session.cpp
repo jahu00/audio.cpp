@@ -3,9 +3,12 @@
 #include "engine/framework/debug/profiler.h"
 #include "engine/framework/runtime/options.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <functional>
 #include <stdexcept>
+#include <vector>
 
 namespace engine::community_models::loudr {
 
@@ -92,8 +95,8 @@ LoudrSession::LoudrSession(
     if (task_.task != runtime::VoiceTaskKind::Tts) {
         throw std::runtime_error("loudR session supports --task tts only");
     }
-    if (task_.mode != runtime::RunMode::Offline) {
-        throw std::runtime_error("loudR session only supports offline mode");
+    if (task_.mode != runtime::RunMode::Offline && task_.mode != runtime::RunMode::Streaming) {
+        throw std::runtime_error("loudR session supports offline and streaming modes only");
     }
     s3gen_storage_ = s3gen_weight_storage(options);
 }
@@ -127,6 +130,22 @@ void LoudrSession::prepare(const runtime::SessionPreparationRequest & request) {
 }
 
 runtime::TaskResult LoudrSession::run(const runtime::TaskRequest & request) {
+    if (task_.mode != runtime::RunMode::Offline) {
+        throw std::runtime_error("loudR run requires an offline session");
+    }
+    return synthesize(request, /*streaming=*/false);
+}
+
+runtime::TaskResult LoudrSession::generate_stream(const runtime::TaskRequest & request) {
+    return synthesize(request, /*streaming=*/true);
+}
+
+void LoudrSession::reset_stream_state() {
+    // The component holds no per-request state: every generate() call derives
+    // its seeds from the request and renders stateless windows.
+}
+
+runtime::TaskResult LoudrSession::synthesize(const runtime::TaskRequest & request, bool streaming) {
     const auto wall_start = std::chrono::steady_clock::now();
     require_prepared("loudR run");
     if (!request.text_input.has_value() || request.text_input->text.empty()) {
@@ -138,10 +157,22 @@ runtime::TaskResult LoudrSession::run(const runtime::TaskRequest & request) {
     const std::string voice_id = option_or(request.options, "voice_id", "joe");
     const std::string language = option_or(request.options, "language", "en");
 
-    const auto outputs = component_->generate(request.text_input->text, language, voice_id, config);
+    // Streaming publishes each edge-faded window as its render completes --
+    // loudkit's stream granularity (one Result per window; the joined audio is
+    // the same bytes the offline path concatenates).
+    std::function<void(const std::vector<float> &)> window_sink;
+    if (streaming && stream_event_sink()) {
+        window_sink = [this](const std::vector<float> & samples) {
+            runtime::StreamEvent event;
+            event.audio_output = runtime::AudioBuffer{kSampleRate, 1, samples};
+            stream_event_sink()(event);
+        };
+    }
+    const auto outputs =
+        component_->generate(request.text_input->text, language, voice_id, config, window_sink);
 
     runtime::TaskResult result;
-    result.audio_output = runtime::AudioBuffer{kSampleRate, 1, outputs.waveform};
+    result.audio_output = runtime::AudioBuffer{kSampleRate, 1, std::move(outputs.waveform)};
     engine::debug::timing_log_scalar("session.wall_ms", engine::debug::elapsed_ms(wall_start));
     return result;
 }

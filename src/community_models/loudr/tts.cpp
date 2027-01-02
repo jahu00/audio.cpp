@@ -398,7 +398,8 @@ engine::codecs::s3gen::S3GenInferenceOutputs LoudrTTSComponent::generate(
     const std::string & text,
     const std::string & language,
     const std::string & voice_id,
-    const LoudrGenerateConfig & config) const {
+    const LoudrGenerateConfig & config,
+    const std::function<void(const std::vector<float> &)> & window_sink) const {
     const auto & profile = voice(voice_id);
 
     // loudkit's engine: split at prose boundaries into window-sized chunks
@@ -439,6 +440,11 @@ engine::codecs::s3gen::S3GenInferenceOutputs LoudrTTSComponent::generate(
             chunks[chunk_index], language, profile, config, index, chunk_seed, prefix,
             is_terminal);
         for (auto & window : windows) {
+            // loudkit stream.pipelined yields one Result per window; the sink
+            // sees the same edge-faded bytes the join concatenates.
+            if (window_sink) {
+                window_sink(window.waveform);
+            }
             waveform.insert(waveform.end(), window.waveform.begin(), window.waveform.end());
         }
         // The carry comes off the last window of the chunk (pair-aligned

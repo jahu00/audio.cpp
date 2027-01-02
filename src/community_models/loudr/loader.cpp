@@ -13,7 +13,8 @@ namespace {
 
 runtime::CapabilitySet capabilities(const LoudrAssets &) {
     runtime::CapabilitySet out;
-    out.supported_tasks.push_back({runtime::VoiceTaskKind::Tts, {runtime::RunMode::Offline}});
+    out.supported_tasks.push_back(
+        {runtime::VoiceTaskKind::Tts, {runtime::RunMode::Offline, runtime::RunMode::Streaming}});
     out.languages = {"en", "es", "de", "pt", "fr", "it", "pl", "nl", "sv", "da"};
     out.supports_speaker_reference = false;
     out.supports_style_condition = false;
@@ -117,9 +118,6 @@ std::unique_ptr<runtime::IVoiceTaskSession> LoudrLoadedModel::create_task_sessio
     const runtime::SessionOptions & options) const {
     if (task.task != runtime::VoiceTaskKind::Tts) {
         throw std::runtime_error("loudR supports TTS only");
-    }
-    if (task.mode != runtime::RunMode::Offline) {
-        throw std::runtime_error("loudR only supports offline mode");
     }
     return std::make_unique<LoudrSession>(task, options, assets_);
 }

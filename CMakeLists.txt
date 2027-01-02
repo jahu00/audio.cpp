@@ -3429,6 +3429,9 @@ add_executable(loudr_postprocess EXCLUDE_FROM_ALL
     src/community_models/loudr/components/loudr_sampler.cpp)
 target_include_directories(loudr_postprocess PRIVATE src/community_models/loudr)
 target_link_libraries(loudr_postprocess PRIVATE engine_runtime)
+# Streaming probe: per-window event contract of the streaming session.
+add_executable(loudr_stream EXCLUDE_FROM_ALL tests/loudr/loudr_stream_main.cpp)
+target_link_libraries(loudr_stream PRIVATE engine_runtime ggml)
 
 audiocpp_add_model(ace_step
     SOURCES

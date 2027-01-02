@@ -25,7 +25,6 @@ model tree until it carries that full backend coverage. Not yet supported:
 
 - **Voice cloning** via reference audio — the 64 shipped voice profiles are the
   only voices; a cloning request fails with a clear error.
-- **Streaming** — offline synthesis only.
 
 ## Packaging: convert the upstream checkpoint
 
@@ -114,6 +113,18 @@ Sampling follows loudkit's LR-SAMPLER-v1 (repetition penalty 1.2 and min-p 0.05
 come from the checkpoint manifest; the manifest's pause-token exemptions and EOS
 floor are honored). `min_p`/`repetition_penalty` are not exposed as request
 options; they track the manifest defaults.
+
+## Streaming
+
+`--mode streaming` publishes each rendered window as its render completes
+(loudkit's stream granularity: one event per window, edge-faded, concatenated
+joins are byte-identical to the offline output). A long passage therefore
+starts playing after its first window instead of after the last one; the
+per-window seeds, carry and postprocess ladder are exactly the offline path's,
+so a repeated stream is deterministic and matches `--mode offline` bit for
+bit. The model is not causal *within* a window — T3 must finish the window
+before its flow/vocoder render — so the event granularity is the window, not
+the token.
 
 ## Voices
 
