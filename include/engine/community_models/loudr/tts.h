@@ -16,6 +16,10 @@
 
 namespace engine::community_models::loudr {
 
+namespace components {
+struct LoudrFunnelData;
+}  // namespace components
+
 struct LoudrGenerateConfig {
     float temperature = 0.8f;
     float min_p = 0.05f;
@@ -44,6 +48,8 @@ public:
     LoudrTTSComponent(
         std::shared_ptr<const LoudrAssets> assets,
         const engine::core::ExecutionContext & execution_context);
+    // Out-of-line: the funnel tables are an incomplete type in this header.
+    ~LoudrTTSComponent();
 
     engine::codecs::s3gen::S3GenInferenceOutputs generate(
         const std::string & text,
@@ -98,6 +104,12 @@ private:
 
     std::shared_ptr<const LoudrAssets> assets_;
     std::shared_ptr<const LoudrTextFrontend> frontend_;
+    // loudkit's speech-text funnel tables (numbers/dates/letters grammars, the
+    // numeral fold and the Polish respelling lexicons), loaded once from the
+    // GGUF sidecars. loudr_speech_text() normalizes the request text before the
+    // chunker sees it. The Polish respelling pair is optional; the number and
+    // numeral tables are required.
+    std::unique_ptr<components::LoudrFunnelData> funnel_;
     std::shared_ptr<const T3InferenceWeights> t3_weights_;
     std::unique_ptr<T3InferenceComponent> t3_;
     std::unique_ptr<engine::codecs::s3gen::S3GenRuntime> s3gen_;

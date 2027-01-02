@@ -26,6 +26,13 @@ Sidecars (embedded in the GGUF, per the model spec's `sources.files`):
 - `loudr_manifest.json` -- the upstream `manifest.json` verbatim; it carries the llama
   config, sampling defaults, chunking, dtype rationale and sampler exemption lists that
   the runtime needs.
+- `numbers.json`, `numerals.json`, `pl_en_respell.json`, `pl_respell_rules.json`
+  -- loudkit's speech-text funnel tables (the text frontend normalizes raw text before
+  chunking; see src/community_models/loudr/components/loudr_speechtext.*). These do not
+  ship in the Hugging Face checkpoint; they live in the loudkit repo (Apache-2.0, with
+  the CMUdict notice for the generated Polish respelling tail) and are copied next to
+  the checkpoint before conversion. The respelling pair is optional at runtime; the
+  number/numeral tables are required.
 
 Dtype policy: the checkpoint already stores the upstream-recommended dtypes (T3 fp16,
 flow decoder estimator fp16, flow encoder/mel2wav fp32 -- mel2wav must stay fp32, fp16
@@ -86,7 +93,8 @@ def parse_args():
         type=Path,
         required=True,
         help="Directory of the Hugging Face checkpoint download (must contain the checkpoint "
-        "safetensors, tokenizer.json, manifest.json and voices/).",
+        "safetensors, tokenizer.json, manifest.json, voices/ and loudkit's four funnel data "
+        "files: numbers.json, numerals.json, pl_en_respell.json, pl_respell_rules.json).",
     )
     parser.add_argument("--output", type=Path, required=True, help="Output native GGUF path.")
     parser.add_argument(
@@ -208,6 +216,17 @@ def stage_voices(model_dir, staging):
     return names
 
 
+# loudkit's speech-text funnel tables (python/loudkit/models/data/). The first two are
+# required by the C++ speech_text port; the Polish respelling pair is optional at runtime
+# but embedded when present for exact Polish parity.
+FUNNEL_SIDECARS = [
+    ("numbers.json", "numbers.json"),
+    ("numerals.json", "numerals.json"),
+    ("pl_en_respell.json", "pl_en_respell.json"),
+    ("pl_respell_rules.json", "pl_respell_rules.json"),
+]
+
+
 def stage_sidecars(model_dir, staging):
     require_file(model_dir / "tokenizer.json")
     require_file(model_dir / "manifest.json")
@@ -215,6 +234,9 @@ def stage_sidecars(model_dir, staging):
     # Verbatim upstream manifest; the runtime reads its llama_config, sampling defaults,
     # chunking and sampler exemption lists from here.
     shutil.copyfile(model_dir / "manifest.json", staging / "loudr_manifest.json")
+    for source_name, staged_name in FUNNEL_SIDECARS:
+        require_file(model_dir / source_name)
+        shutil.copyfile(model_dir / source_name, staging / staged_name)
 
 
 def run_converter(args, staging):

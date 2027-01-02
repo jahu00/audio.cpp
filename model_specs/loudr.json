@@ -149,7 +149,13 @@
       },
       "files": {
         "tokenizer_json": "model:tokenizer.json",
-        "manifest": "model:loudr_manifest.json"
+        "manifest": "model:loudr_manifest.json",
+        "numbers_json": "model:numbers.json",
+        "numerals_json": "model:numerals.json"
+      },
+      "optional_files": {
+        "pl_respell_json": "model:pl_en_respell.json",
+        "pl_rules_json": "model:pl_respell_rules.json"
       },
       "tensors": {
         "t3": {

@@ -3,6 +3,7 @@
 #include "components/loudr_chunking.h"
 #include "components/loudr_edge_fade.h"
 #include "components/loudr_sampler.h"
+#include "components/loudr_speechtext.h"
 
 #include "engine/framework/io/json.h"
 
@@ -119,6 +120,8 @@ engine::codecs::s3gen::S3GenInferenceOutputs synthesize_waveform(
 
 }  // namespace
 
+LoudrTTSComponent::~LoudrTTSComponent() = default;
+
 LoudrTTSComponent::LoudrTTSComponent(
     std::shared_ptr<const LoudrAssets> assets,
     const engine::core::ExecutionContext & execution_context)
@@ -128,6 +131,23 @@ LoudrTTSComponent::LoudrTTSComponent(
     }
 
     frontend_ = LoudrTextFrontend::load(assets_->resources.require_file("tokenizer_json"));
+
+    // loudkit's speech-text funnel tables (frontend/numbers.py + dates.py +
+    // letters.py grammars, the numeral fold and the Polish respelling
+    // lexicons). loudr_speech_text() runs on the request text before the
+    // chunker, matching loudkit's engine._stream. The spec makes the number
+    // and numeral tables required sidecars; the Polish respelling pair is
+    // optional (an absent lexicon just disables Polish loanword respelling).
+    funnel_ = std::make_unique<components::LoudrFunnelData>();
+    *funnel_ = components::loudr_load_funnel_data(
+        assets_->resources.read_text("numbers_json"),
+        assets_->resources.read_text("numerals_json"),
+        assets_->resources.has_file("pl_respell_json")
+            ? assets_->resources.read_text("pl_respell_json")
+            : std::string(),
+        assets_->resources.has_file("pl_rules_json")
+            ? assets_->resources.read_text("pl_rules_json")
+            : std::string());
 
     // loudkit's reference graphs compute the T3 stack in fp32 (its ONNX export
     // upcasts the fp16 checkpoint weights), and its RMSNorm explicitly normalizes
@@ -314,13 +334,18 @@ engine::codecs::s3gen::S3GenInferenceOutputs LoudrTTSComponent::generate(
     // (frontend/chunking.py split_text), render each chunk under its own
     // derived seed with a short speech-token carry, and concatenate the
     // edge-faded renders (stream.joined).
+    // loudkit's engine._stream normalizes the whole text with speech_text
+    // first, then splits the *normalized* text into chunks (verified against
+    // loudkit stream.py/engine.py: prepared = speech_text(text, language);
+    // chunks = split_text(prepared, ...)).
+    const std::string normalized = components::loudr_speech_text(text, language, *funnel_);
     components::LoudrChunkConfig chunk_config;
     chunk_config.enabled = chunking_enabled_;
     chunk_config.max_tokens = chunk_max_tokens_;
     chunk_config.prefix_tokens = chunk_prefix_tokens_;
     chunk_config.split_on = chunk_split_on_;
     const auto chunks = components::loudr_split_text(
-        components::loudr_utf8_to_codepoints(text), chunk_config, language);
+        components::loudr_utf8_to_codepoints(normalized), chunk_config, language);
     if (chunks.empty()) {
         throw std::runtime_error(
             "loudR: nothing to speak -- the text funnel removed every character");

@@ -3379,8 +3379,12 @@ audiocpp_add_model(loudr
     SOURCES
         src/community_models/loudr/components/component_weights.cpp
         src/community_models/loudr/components/loudr_chunking.cpp
+        src/community_models/loudr/components/loudr_dates.cpp
         src/community_models/loudr/components/loudr_edge_fade.cpp
+        src/community_models/loudr/components/loudr_letters.cpp
+        src/community_models/loudr/components/loudr_numbers.cpp
         src/community_models/loudr/components/loudr_sampler.cpp
+        src/community_models/loudr/components/loudr_speechtext.cpp
         src/community_models/loudr/t3_weights.cpp
         src/community_models/loudr/t3_component.cpp
         src/community_models/loudr/text_tokenizer.cpp
@@ -3391,6 +3395,8 @@ audiocpp_add_model(loudr
         src/community_models/loudr/tts.cpp
     INCLUDES
         engine/community_models/loudr/loader.h
+    OBJECT_LIBRARIES
+        utf8proc_vendor
     LOADERS
         engine::community_models::loudr::make_loudr_loader
 )

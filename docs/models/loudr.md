@@ -25,11 +25,10 @@ runtime test coverage core models have. Not yet supported:
 - **Voice cloning** via reference audio — the 64 shipped voice profiles are the
   only voices; a cloning request fails with a clear error.
 - **Streaming** — offline synthesis only.
-- **Full text funnel** — plain-text synthesis works in all ten languages; the
-  language-specific normalization (numbers, dates, letters) that loudkit's frontend
-  applies is English-complete and the other nine are planned. Note: loudkit
-  splits the *normalized* text, so texts whose chunk boundaries depend on
-  number/date normalization may split differently until the funnel is ported.
+- **Postprocess detectors** — loudkit's inspect/retry/trim pass (trailing-filler
+  trims, echo/dropout retries) is not ported. Clean renders are unaffected; on
+  texts where loudkit's trim would cut a trailing pause the token streams differ
+  by the trimmed tail (audio.cpp speaks everything the model generated).
 
 ## Packaging: convert the upstream checkpoint
 
@@ -47,6 +46,15 @@ checkpoint into one self-contained, audio.cpp-native GGUF:
   ~12 kHz NSF phase artifact — the manifest ships these dtypes deliberately).
 - `tokenizer.json` and `manifest.json` are embedded as sidecars; the model spec
   (`model_specs/loudr.json`) is embedded in the GGUF.
+- loudkit's four speech-text funnel tables (`numbers.json`, `numerals.json`,
+  `pl_en_respell.json`, `pl_respell_rules.json` — the number/date/letter
+  grammars, the Unicode numeral fold and the Polish respelling lexicons) are
+  embedded as sidecars too. They do not ship in the Hugging Face checkpoint;
+  copy them from the loudkit repo (`python/loudkit/models/data/`, Apache-2.0
+  with the CMUdict notice for the generated Polish tail) into the model
+  directory before converting. The respelling pair is optional at runtime
+  (an absent lexicon only disables Polish loanword respelling); the number and
+  numeral tables are required.
 - Token arrays in the voice profiles are cast int64→int32; `prompt_mel` ships
   mel-first and the converter transposes it to frames-first.
 
@@ -59,7 +67,10 @@ cmake --build build/debug --parallel --target audiocpp_gguf
 # 2. Download the checkpoint (~11 GB)
 hf download loudreader/loudr-1 --local-dir models/loudr-1
 
-# 3. Convert (orig dtype keeps the checkpoint's f16/f32 split)
+# 3. Copy loudkit's funnel tables next to the checkpoint (see above)
+cp loudkit/python/loudkit/models/data/{numbers,numerals,pl_en_respell,pl_respell_rules}.json models/loudr-1/
+
+# 4. Convert (orig dtype keeps the checkpoint's f16/f32 split)
 python3 tools/gguf/loudr_convert.py \
     --model-dir models/loudr-1 \
     --output models/loudR-1-GGUF/loudr-1-orig.gguf \
@@ -68,8 +79,9 @@ python3 tools/gguf/loudr_convert.py \
 ```
 
 Verify with `build/debug/bin/audiocpp_gguf --inspect models/loudR-1-GGUF/loudr-1-orig.gguf`
-(expect `embedded_sidecars=true`, `embedded_model_spec=true`, and `t3`/`s3gen`/`voices`
-namespaces; ~720 MB).
+(expect `embedded_sidecars=true` with six sidecars, `embedded_model_spec=true`,
+and `t3`/`s3gen`/`voices` namespaces; ~730 MB base, ~764 MB with the funnel
+tables — the 6.5 MB Polish respelling lexicon is the bulk of it).
 
 For loudr-1-turbo, download `loudreader/loudr-1-turbo` and pass its directory:
 the converter picks the turbo checkpoint by name, and the runtime selects the
@@ -127,6 +139,16 @@ Validated against loudkit 0.2.0 on CPU (same seed → same output):
   ~3e-4, greedy chains followed (`tests/loudr/t3_parity_cases.json`).
 - **Sampled tokens**: identical to loudkit at the same seed (e.g. 29/29 tokens
   for a short sentence).
+- **Text funnel**: the full `speech_text` pipeline (ports of loudkit's
+  `numbers.py`, `dates.py`, `letters.py` and `speechtext.py`) is parity-verified
+  against loudkit — 9,661 number/date/letter conformance + fuzz cases and 710
+  speech cases, 0 mismatches across all ten languages
+  (`tests/loudr/loudr_numbers_compare.py`, `loudr_speechtext_compare.py`).
+  The engine normalizes the whole request text before the chunker, exactly
+  like loudkit's `engine._stream`; an end-to-end check with numbers, a date,
+  an acronym and a currency symbol ("On March 7, 2026, NATO spent $3.5
+  billion on 12 radar systems.") matches loudkit 154/154 tokens at waveform
+  correlation 0.99998.
 - **Audio**: flow mel correlation 1.000000; waveform correlation 0.9989–0.9999
   across three voices and two text lengths (residual is fp16-estimator
   accumulation order). loudkit's deterministic Philox noise fields (per-stage
@@ -142,7 +164,11 @@ Validated against loudkit 0.2.0 on CPU (same seed → same output):
   carry) and 1813/1813 tokens (13 chunks, 72 s of audio) for turbo; 233/233
   tokens (2 chunks, per-token prefix carry) for the base model. Waveform
   correlations 0.9998–0.9999. The chunker itself matches loudkit's
-  `split_text` on every test input (including a 13-chunk passage).
+  `split_text` on every test input (including a 13-chunk passage). A
+  nine-chunk number/date-heavy passage matches 1133/1133 tokens against
+  loudkit with loudkit's postprocess detectors disabled; with them on,
+  loudkit trims a three-token trailing pause that audio.cpp speaks in full
+  (the unported-detectors note above).
 
 One known upstream variance: loudkit's torch-CPU backend runs T3 in fp16, whose
 logits differ from its fp32 ONNX export by up to ~3.0 — close sampled calls can
@@ -155,3 +181,43 @@ the fp32 ONNX reference exactly.
 |---|---|---|
 | loudR-1 (T3 + S3Gen + 64 voices) | [`loudreader/loudr-1`](https://huggingface.co/loudreader/loudr-1) | Apache-2.0 |
 | loudR-1-turbo | [`loudreader/loudr-1-turbo`](https://huggingface.co/loudreader/loudr-1-turbo) | Apache-2.0 (supported: `fusion_mtp2` pair decode) |
+
+## Vendored funnel data
+
+The GGUF embeds four data tables from the
+[loudkit](https://github.com/loudreader/loudkit) repo
+(`python/loudkit/models/data/`, Apache-2.0, Copyright 2026 LoudReader):
+`numbers.json`, `numerals.json`, `pl_en_respell.json` and
+`pl_respell_rules.json`. They are the reference engine's text-funnel tables;
+the C++ `speech_text` port reads them so normalization matches loudkit exactly.
+
+`pl_en_respell.json` is generated from CMUdict and is a derived work, so its
+notice reproduces here as the license requires:
+
+> CMUdict (Carnegie Mellon Pronouncing Dictionary)
+> Copyright (C) 1993-2015 Carnegie Mellon University. All rights reserved.
+>
+> Redistribution and use in source and binary forms, with or without
+> modification, are permitted provided that the following conditions
+> are met:
+>
+> 1. Redistributions of source code must retain the above copyright
+>    notice, this list of conditions and the following disclaimer.
+>    The contents of this file are deemed to be source code.
+>
+> 2. Redistributions in binary form must reproduce the above copyright
+>    notice, this list of conditions and the following disclaimer in
+>    the documentation and/or other materials provided with the
+>    distribution.
+>
+> THIS SOFTWARE IS PROVIDED BY CARNEGIE MELLON UNIVERSITY ``AS IS'' AND
+> ANY EXPRESSED OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+> THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+> PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL CARNEGIE MELLON UNIVERSITY
+> NOR ITS EMPLOYEES BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+> SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+> LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+> DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+> THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+> (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+> OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
