@@ -20,6 +20,7 @@
 #include "components/loudr_dates.h"
 #include "components/loudr_letters.h"
 #include "components/loudr_numbers.h"
+#include "components/loudr_speechtext.h"
 
 #include <cstdio>
 #include <fstream>
@@ -65,10 +66,17 @@ std::string json_escape(const std::string & s) {
 
 int main(int argc, char ** argv) {
     std::string numbers_path, cases_path, out_path;
+    std::string numerals_path, respell_path, rules_path;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--numbers" && i + 1 < argc) {
             numbers_path = argv[++i];
+        } else if (arg == "--numerals" && i + 1 < argc) {
+            numerals_path = argv[++i];
+        } else if (arg == "--respell" && i + 1 < argc) {
+            respell_path = argv[++i];
+        } else if (arg == "--rules" && i + 1 < argc) {
+            rules_path = argv[++i];
         } else if (arg == "--cases" && i + 1 < argc) {
             cases_path = argv[++i];
         } else if (arg == "--out" && i + 1 < argc) {
@@ -76,7 +84,9 @@ int main(int argc, char ** argv) {
         }
     }
     if (numbers_path.empty() || cases_path.empty() || out_path.empty()) {
-        std::fprintf(stderr, "usage: loudr_numbers --numbers F --cases F --out F\n");
+        std::fprintf(stderr,
+                     "usage: loudr_numbers --numbers F --cases F --out F "
+                     "[--numerals F --respell F --rules F]\n");
         return 2;
     }
     try {
@@ -89,6 +99,17 @@ int main(int argc, char ** argv) {
         const auto letter_tables =
             engine::community_models::loudr::components::loudr_parse_letter_tables(
                 numbers_json_text);
+        // Full funnel data (numerals + Polish respelling) for the speech kinds.
+        engine::community_models::loudr::components::LoudrFunnelData funnel;
+        bool have_funnel = false;
+        if (!numerals_path.empty() || !respell_path.empty() || !rules_path.empty()) {
+            funnel = engine::community_models::loudr::components::loudr_load_funnel_data(
+                numbers_json_text,
+                numerals_path.empty() ? "" : read_file(numerals_path),
+                respell_path.empty() ? "" : read_file(respell_path),
+                rules_path.empty() ? "" : read_file(rules_path));
+            have_funnel = true;
+        }
         const auto cases = engine::io::json::parse(read_file(cases_path));
         using engine::io::json::Value;
         std::string out = "[\n";
@@ -173,6 +194,17 @@ int main(int argc, char ** argv) {
                                                           c.require("text").as_string(),
                                                           language);
                     result = said.has_value() ? *said : "<null>";
+                } else if (kind == "speech") {
+                    if (!have_funnel) {
+                        throw std::runtime_error("speech needs --numerals/--respell/--rules");
+                    }
+                    result = loudr_speech_text(c.require("text").as_string(), language, funnel);
+                } else if (kind == "respell") {
+                    if (!have_funnel) {
+                        throw std::runtime_error("respell needs --respell/--rules");
+                    }
+                    result = loudr_lexical_respelling(c.require("text").as_string(), language,
+                                                      funnel);
                 } else {
                     throw std::runtime_error("unknown kind " + kind);
                 }

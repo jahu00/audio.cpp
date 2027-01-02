@@ -3410,7 +3410,8 @@ add_executable(loudr_numbers EXCLUDE_FROM_ALL
     src/community_models/loudr/components/loudr_chunking.cpp
     src/community_models/loudr/components/loudr_dates.cpp
     src/community_models/loudr/components/loudr_letters.cpp
-    src/community_models/loudr/components/loudr_numbers.cpp)
+    src/community_models/loudr/components/loudr_numbers.cpp
+    src/community_models/loudr/components/loudr_speechtext.cpp)
 target_include_directories(loudr_numbers PRIVATE src/community_models/loudr)
 target_link_libraries(loudr_numbers PRIVATE engine_runtime utf8proc_vendor)
 

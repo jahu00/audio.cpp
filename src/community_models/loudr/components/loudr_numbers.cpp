@@ -1180,8 +1180,8 @@ std::optional<std::string> loudr_scale_suffix_word(const std::string & suffix,
         return std::nullopt;
     }
     static const std::pair<const char *, int64_t> kScaleSuffixes[] = {
-        {"bn", 1000000000000LL},
-        {"tn", 1000000000000000LL},
+        {"bn", 1000000000LL},
+        {"tn", 1000000000000LL},
         {"k", 1000},
         {"m", 1000000},
         {"b", 1000000000LL},
@@ -1444,22 +1444,28 @@ bool street_address_before(const std::vector<uint32_t> & text, size_t lo, size_t
     };
     auto is_space = [](uint32_t c) { return c == ' ' || c == '\t'; };
 
-    // Recursive attempt: from `pos`, try to reach exactly `hi` through
-    // 1..4 street-name words and the final spaces.
-    std::function<bool(size_t, int)> words_left = [&](size_t pos, int words) -> bool {
-        if (words == 0) {
-            // [ \t]{1,4}\Z
+    // (?<![A-Za-z0-9])[0-9]{1,7}(?:[ \t]{1,4}[A-Z][A-Za-z'-]{0,24}){1,4}[ \t]{1,4}\Z
+    // matched within [lo, hi). `words_matched` counts the street-name words so
+    // far; the run stops (trailing spaces to hi) after 1..4 of them.
+    std::function<bool(size_t, int)> words_left = [&](size_t pos, int words_matched) -> bool {
+        // Stop here: [ \t]{1,4}\Z (only after at least one word).
+        if (words_matched >= 1) {
             size_t scan = pos;
             size_t spaces = 0;
-            while (scan < text.size() && is_space(text[scan]) && spaces < 4) {
+            while (scan < hi && is_space(text[scan]) && spaces < 4) {
                 ++scan;
                 ++spaces;
             }
-            return spaces >= 1 && scan == hi;
+            if (spaces >= 1 && scan == hi) {
+                return true;
+            }
         }
-        // [ \t]{1,4} [A-Z] [A-Za-z'-]{0,24}
+        // Another word: [ \t]{1,4}[A-Z][A-Za-z'-]{0,24} (up to four total).
+        if (words_matched >= 4) {
+            return false;
+        }
         for (size_t spaces = 4; spaces >= 1; --spaces) {
-            if (pos + spaces >= text.size()) {
+            if (pos + spaces >= hi) {
                 continue;
             }
             bool ok = true;
@@ -1473,7 +1479,10 @@ bool street_address_before(const std::vector<uint32_t> & text, size_t lo, size_t
                 continue;
             }
             const size_t name_start = pos + spaces + 1;
-            const size_t max_n = std::min<size_t>(24, text.size() - name_start);
+            if (name_start >= hi) {
+                continue;
+            }
+            const size_t max_n = std::min<size_t>(24, hi - name_start);
             for (size_t n = max_n;; --n) {
                 bool name_ok = true;
                 for (size_t j = 0; j < n; ++j) {
@@ -1482,7 +1491,7 @@ bool street_address_before(const std::vector<uint32_t> & text, size_t lo, size_t
                         break;
                     }
                 }
-                if (name_ok && words_left(name_start + n, words - 1)) {
+                if (name_ok && words_left(name_start + n, words_matched + 1)) {
                     return true;
                 }
                 if (n == 0) {
@@ -1494,7 +1503,7 @@ bool street_address_before(const std::vector<uint32_t> & text, size_t lo, size_t
     };
 
     for (size_t start = lo; start < hi; ++start) {
-        // (?<![A-Za-z0-9]) -- Python's lookbehind sees text[lo-1] when lo > 0.
+        // (?<![A-Za-z0-9]): Python's lookbehind sees text[lo-1] when lo > 0.
         if (start == lo && lo > 0) {
             const uint32_t prev = text[lo - 1];
             if ((prev >= 'A' && prev <= 'Z') || (prev >= 'a' && prev <= 'z') ||
@@ -1502,13 +1511,12 @@ bool street_address_before(const std::vector<uint32_t> & text, size_t lo, size_t
                 continue;
             }
         }
-        // [0-9]{1,7} greedy, then backtrack.
         size_t digits = 0;
         while (digits < 7 && start + digits < hi && is_digit(text[start + digits])) {
             ++digits;
         }
         for (size_t d = digits; d >= 1; --d) {
-            if (words_left(start + d, 4)) {
+            if (words_left(start + d, 0)) {
                 return true;
             }
         }
@@ -1615,7 +1623,7 @@ std::string loudr_expand_abbreviations(const std::string & text_in,
                                                                            text.begin() + end));
                         if (written == "Dr." &&
                             (in_list(compass_directions(), name) ||
-                             street_address_before(text, first >= 160 ? first - 160 : 0, first))) {
+                             street_address_before(text, i >= 160 ? i - 160 : 0, i))) {
                             // Keep the title as written.
                         } else if (!in_list(sentence_starters(), name)) {
                             const std::vector<uint32_t> spoken_cps =

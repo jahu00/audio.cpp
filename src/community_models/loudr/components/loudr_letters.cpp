@@ -239,9 +239,17 @@ int loudr_said_parts(const LoudrLetterTables & tables,
         return 0;
     }
     const LoudrLetterTable & entry = it->second;
+    // Python checks `parts[count] in names` where names is the set of the
+    // table's *values* (the spoken names), not its keys (the letters).
+    std::vector<std::string> name_values;
+    name_values.reserve(entry.names.size());
+    for (const auto & [letter, name] : entry.names) {
+        name_values.push_back(name);
+    }
     int count = 0;
     while (count < static_cast<int>(parts.size()) &&
-           entry.names.find(parts[static_cast<size_t>(count)]) != entry.names.end()) {
+           std::find(name_values.begin(), name_values.end(),
+                      parts[static_cast<size_t>(count)]) != name_values.end()) {
         ++count;
     }
     int longest = count >= kMinLetters ? count : 0;
