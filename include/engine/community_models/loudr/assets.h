@@ -13,6 +13,11 @@ struct LoudrAssets {
     std::shared_ptr<const engine::assets::TensorSource> t3_weights;
     std::shared_ptr<const engine::assets::TensorSource> s3gen_weights;
     std::shared_ptr<const engine::assets::TensorSource> voices;
+    // Reference-audio cloning weights (loudr-1-enrollment.safetensors with the
+    // s3gen. prefix stripped, and ve.safetensors). Null when the package was
+    // converted without them: built-in voices still work, cloning does not.
+    std::shared_ptr<const engine::assets::TensorSource> enrollment;
+    std::shared_ptr<const engine::assets::TensorSource> voice_encoder;
 };
 
 std::shared_ptr<const LoudrAssets> load_loudr_assets(const std::filesystem::path & model_path);

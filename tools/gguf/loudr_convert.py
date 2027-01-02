@@ -18,6 +18,11 @@ Staged namespaces:
 - `s3gen`   -- `s3gen.*` tensors with the prefix stripped (`flow.*`, `mel2wav.*`).
 - `voices`  -- the shipped built-in voice profiles, merged into one file with
   `<voice>/<tensor>` keys. Integer token arrays are cast int64 -> int32.
+- `enrollment` -- `loudr-1-enrollment.safetensors` (`s3gen.tokenizer.*` S3 FSQ speech
+  tokenizer + `s3gen.speaker_encoder.*` CAM++ x-vector) with the `s3gen.` prefix
+  stripped; binds the framework S3Tokenizer/Campplus runtimes directly. Skipped when
+  the file is absent, which yields a package without reference-audio cloning.
+- `voice_encoder` -- `ve.safetensors` verbatim (256-d utterance voice encoder).
 
 Sidecars (embedded in the GGUF, per the model spec's `sources.files`):
 
@@ -66,6 +71,17 @@ CHECKPOINT = "loudr-1.safetensors"
 # binds; loudkit's own loader tolerates its absence the same way.
 DROPPED_TENSORS = {"tfmr.embed_tokens.weight"}
 
+# The enrollment checkpoint and the utterance voice encoder are separate HF files;
+# together they carry loudR's reference-audio voice cloning (loudkit enroll.py):
+#   loudr-1-enrollment.safetensors -- s3gen.tokenizer.* (S3 FSQ speech tokenizer) and
+#       s3gen.speaker_encoder.* (CAM++ 192-d x-vector), staged under the `enrollment`
+#       namespace with the `s3gen.` prefix stripped so the framework runtimes bind
+#       `tokenizer.*` / `speaker_encoder.*` directly.
+#   ve.safetensors -- the 256-d utterance (RTC-style) voice encoder, staged verbatim
+#       under `voice_encoder`.
+ENROLLMENT = "loudr-1-enrollment.safetensors"
+VOICE_ENCODER = "ve.safetensors"
+
 # Ordered keep-type rules mirroring the upstream manifest dtype_map. First match wins
 # (audiocpp_gguf semantics), so the estimator pin must precede the whole-flow pin.
 MANIFEST_DTYPE_RULES = [
@@ -81,6 +97,10 @@ MANIFEST_DTYPE_RULES = [
     ("t3*", "f16"),
     # Voice profiles and integer token arrays keep their staged dtype.
     ("voices/*", "orig"),
+    # Enrollment weights stay fp32: the reference enroller runs fp32 CPU, and the
+    # CAM++/LSTM enrollment path has no quantization budget of its own.
+    ("enrollment/*", "f32"),
+    ("voice_encoder/*", "f32"),
 ]
 
 
@@ -93,8 +113,9 @@ def parse_args():
         type=Path,
         required=True,
         help="Directory of the Hugging Face checkpoint download (must contain the checkpoint "
-        "safetensors, tokenizer.json, manifest.json, voices/ and loudkit's four funnel data "
-        "files: numbers.json, numerals.json, pl_en_respell.json, pl_respell_rules.json).",
+        "safetensors, tokenizer.json, manifest.json, voices/, loudr-1-enrollment.safetensors "
+        "and ve.safetensors (voice cloning; staged when present) and loudkit's four funnel "
+        "data files: numbers.json, numerals.json, pl_en_respell.json, pl_respell_rules.json).",
     )
     parser.add_argument("--output", type=Path, required=True, help="Output native GGUF path.")
     parser.add_argument(
@@ -194,6 +215,29 @@ def stage_checkpoints(model_dir, checkpoint_name, staging):
     return t3_tensors, s3gen_tensors
 
 
+def stage_enrollment(model_dir, staging):
+    """Stage the reference-audio cloning weights (optional at conversion time)."""
+    enrollment_path = model_dir / ENROLLMENT
+    voice_encoder_path = model_dir / VOICE_ENCODER
+    if not enrollment_path.is_file() or not voice_encoder_path.is_file():
+        print(f"skipping enrollment staging: {ENROLLMENT} / {VOICE_ENCODER} not in {model_dir}")
+        return False
+    tensors = load_file(str(enrollment_path))
+    stripped = {}
+    for name, value in tensors.items():
+        if not name.startswith("s3gen."):
+            raise KeyError(f"{ENROLLMENT}: unexpected tensor namespace: {name}")
+        stripped[name[len("s3gen."):]] = value
+    if not any(k.startswith("tokenizer.") for k in stripped) or not any(
+        k.startswith("speaker_encoder.") for k in stripped
+    ):
+        raise RuntimeError(f"{ENROLLMENT} lacks tokenizer/speaker_encoder tensors")
+    save_file(stripped, staging / "enrollment.safetensors")
+    shutil.copyfile(voice_encoder_path, staging / "voice_encoder.safetensors")
+    print(f"staged enrollment ({len(stripped)} tensors) and voice encoder")
+    return True
+
+
 def stage_voices(model_dir, staging):
     voices_dir = model_dir / "voices"
     if not voices_dir.is_dir():
@@ -245,6 +289,13 @@ def run_converter(args, staging):
         "--input", f"t3={staging / 't3.safetensors'}",
         "--input", f"s3gen={staging / 's3gen.safetensors'}",
         "--input", f"voices={staging / 'voices.safetensors'}",
+    ]
+    if (staging / "enrollment.safetensors").is_file():
+        command += [
+            "--input", f"enrollment={staging / 'enrollment.safetensors'}",
+            "--input", f"voice_encoder={staging / 'voice_encoder.safetensors'}",
+        ]
+    command += [
         "--root", str(staging),
         "--output", str(args.output),
         "--type", args.type,
@@ -280,6 +331,7 @@ def main():
 
     stage_checkpoints(model_dir, checkpoint_name, staging)
     stage_voices(model_dir, staging)
+    stage_enrollment(model_dir, staging)
     stage_sidecars(model_dir, staging)
     run_converter(args, staging)
     print(f"wrote {args.output}")

@@ -7,7 +7,9 @@ token generator (16 layers, grouped-query attention, a 32-query perceiver over t
 voice/speaker conditioning), a **conditional-flow-matching S3Gen** decoder
 (shared with Chatterbox/Chatterbox Turbo in this codebase), and a **HiFT/NSF**
 vocoder. It ships 64 built-in voice profiles across ten languages
-(en, es, de, pt, fr, it, pl, nl, sv, da).
+(en, es, de, pt, fr, it, pl, nl, sv, da), and clones a voice from a short
+reference recording via loudkit's enrollment recipe (see
+[Voice cloning](#voice-cloning)).
 
 **Status: experimental.** Both the loudr-1 base model and loudr-1-turbo
 (`fusion_mtp2` two-token decode) load and generate audio end to end, validated
@@ -23,8 +25,9 @@ an AMD RX 7900 XTX; see [Performance](#performance)); CUDA and Metal are not
 yet exercised. This family lives under `community_models` rather than the core
 model tree until it carries that full backend coverage. Not yet supported:
 
-- **Voice cloning** via reference audio — the 64 shipped voice profiles are the
-  only voices; a cloning request fails with a clear error.
+- **Post-enrollment voice storage** — every cloning request re-derives the
+  profile from the reference audio (cached per session by audio content); there
+  is no on-disk voice registry yet.
 
 ## Packaging: convert the upstream checkpoint
 
@@ -53,6 +56,15 @@ checkpoint into one self-contained, audio.cpp-native GGUF:
   numeral tables are required.
 - Token arrays in the voice profiles are cast int64→int32; `prompt_mel` ships
   mel-first and the converter transposes it to frames-first.
+- The two reference-cloning weight files are staged when present: the HF
+  `loudr-1-enrollment.safetensors` (S3 FSQ speech tokenizer + CAM++ 192-d
+  x-vector) under the `enrollment` namespace with the `s3gen.` prefix stripped,
+  and `ve.safetensors` (the 256-d utterance voice encoder) verbatim under
+  `voice_encoder`. Both stay fp32 (the reference enroller runs fp32 CPU, and
+  the enrollment path has no quantization budget of its own); together they add
+  ~528 MB. A package converted without them still loads and serves the built-in
+  voices; a cloning request then fails with a reconversion hint. The spec
+  declares both as `optional_tensors`.
 
 ### Converting it yourself
 
@@ -91,6 +103,11 @@ direction.
 audiocpp_cli --task tts --family loudr \
     --model models/loudR-1-GGUF/loudr-1-orig.gguf \
     --text "Hello from loudR." --request-option voice_id=joe --out out.wav
+
+# ... or clone a voice from a reference recording:
+audiocpp_cli --task tts --family loudr \
+    --model models/loudR-1-GGUF/loudr-1-orig.gguf \
+    --text "Hello from my voice." --voice-ref reference.wav --out out.wav
 ```
 
 ## Request Options (use with `--request-option`)
@@ -141,6 +158,35 @@ sophie, soren, stefan, thorsten, tiago, tomasz, tugao, zofia.
 Voices with shorter prompt profiles (e.g. `emma`: 231 prompt tokens) are padded to
 the model's static conditioning window exactly like loudkit's `frame_windows`, so
 every voice renders with the same 493-token flow row.
+
+## Voice cloning
+
+Pass a reference recording with `--voice-ref <wav>` (or `voice_ref` in a JSON
+request); the session enrolls it and renders with the derived profile. The
+enrollment is a port of loudkit's `enroll.py` (`models/enroll.py`), which the
+shipped profiles were themselves derived with:
+
+- the reference is resampled to 24 kHz with loudkit's torchaudio
+  `sinc_interp_hann` law; the prompt uses the first 10 s, the speaker embedding
+  reads the whole clip;
+- the S3 FSQ speech tokenizer (`tokenizer.*` from the enrollment checkpoint)
+  turns the capped clip into 25 Hz speech tokens aligned with the 24 kHz
+  matcha log-mel at two mel frames per token (the S3Gen flow conditioning), and
+  the first 6 s into up to 150 perceiver prompt tokens (the T3 conditioning);
+- the CAM++ speaker encoder produces the 192-d flow embedding;
+- the utterance (RTC-style) voice encoder — librosa-trimmed 16 kHz audio →
+  40-bin power mel → 160-frame partials at stride 77 → 3×256 LSTM → ReLU(proj)
+  → per-partial L2 norm → mean → L2 norm — produces the 256-d speaker
+  embedding. This stage carries its own exact-f64-DFT mel: the shared mel
+  frontend's f32 rounding lands within the reference's noise floor only with a
+double-precision transform.
+
+loudkit's preflight applies verbatim: mono, finite, 1–30 s, peak ≥ 1e-4,
+positive sample rate. The enrolled profile is cached per session by reference
+content, so repeated requests over one recording pay enrollment once. Note that
+loudkit's own `lk.enroll()` runs an optional third-party "studio" cleanup by
+default (`studio=True` on torch devices); this port enrolls the recording as
+given, matching `studio=False` / the library-internal `TorchVoiceEnroller`.
 
 ## Performance
 
@@ -205,6 +251,16 @@ Validated against loudkit 0.2.0 on CPU (same seed → same output):
   `split_text` on every test input (including a 13-chunk passage). A
   nine-chunk number/date-heavy passage matches 1132/1132 tokens against
   loudkit's default (trim-mode) output.
+- **Reference-audio enrollment**: every stage of loudkit's committed enrollment
+  fixture (`tests/loudr/fixtures/enrollment`, vendored from loudkit 0.2.0) is
+  reproduced by `tests/loudr/loudr_enroll_main.cpp` — the 24k→16k resampled
+  waveforms and the trimmed voice-encoder input bit-exact, both FSQ token rows
+  (250 prompt + 150 cond) exactly, the matcha/S3/Kaldi frontends at the
+  reference's own f32 noise floor (≤1.1e-3), the CAM++ flow embedding within
+  1.3e-5 and the utterance speaker embedding within 1.6e-7. End to end, an
+  enrolled-voice render matches loudkit (enrolled with `studio=False`): 206/206
+  tokens at waveform correlation 0.999995 (base/CPU), 173/173 at 0.999983
+  (turbo/Vulkan), and a number/date sentence matches 216/216 at 0.999809.
 - **Postprocess detectors**: loudkit's inspect/retry/trim layer is ported
   (`components/loudr_postprocess.*` — trailing-filler, terminal-echo,
   desperation, ended-tail, repetition-loop, stall and dropout detectors, the
@@ -229,7 +285,14 @@ the fp32 ONNX reference exactly.
 | loudR-1 (T3 + S3Gen + 64 voices) | [`loudreader/loudr-1`](https://huggingface.co/loudreader/loudr-1) | Apache-2.0 |
 | loudR-1-turbo | [`loudreader/loudr-1-turbo`](https://huggingface.co/loudreader/loudr-1-turbo) | Apache-2.0 (supported: `fusion_mtp2` pair decode) |
 
-## Vendored funnel data
+## Vendored data
+
+`tests/loudr/fixtures/enrollment/` vendors loudkit's enrollment parity fixture
+(`tests/data/enrollment` in the loudkit repo, Apache-2.0): the reference clip
+plus every intermediate and final tensor its `TorchVoiceEnroller.enroll()`
+produces for it. It is the stage-by-stage parity spec for the enrollment port
+(see [Parity](#parity-and-validation)); `profile.safetensors` is omitted as a
+duplicate of the raw stage tensors.
 
 The GGUF embeds four data tables from the
 [loudkit](https://github.com/loudreader/loudkit) repo

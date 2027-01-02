@@ -2,7 +2,7 @@
   "schema_version": 1,
   "family": "loudr",
   "display_name": "loudR-1",
-  "description": "loudR-1 is a compact multilingual voice-cloning TTS model (24 kHz, 25 Hz speech tokens) from the loudreader/loudkit project: a Llama-style T3 token generator, a conditional-flow-matching S3Gen decoder, and a HiFT/NSF vocoder. Ships 64 built-in voices across ten languages; voice cloning via reference audio is planned. Apache-2.0.",
+  "description": "loudR-1 is a compact multilingual voice-cloning TTS model (24 kHz, 25 Hz speech tokens) from the loudreader/loudkit project: a Llama-style T3 token generator, a conditional-flow-matching S3Gen decoder, and a HiFT/NSF vocoder. Ships 64 built-in voices across ten languages; reference-audio voice cloning via loudkit's enrollment recipe when the package carries the enrollment weights. Apache-2.0.",
   "category": "tts",
   "status": "experimental",
   "tasks": [
@@ -31,7 +31,8 @@
   },
   "capabilities": {
     "tts": [
-      "built_in_voices"
+      "built_in_voices",
+      "speaker_reference"
     ]
   },
   "options": {
@@ -171,6 +172,16 @@
         "voices": {
           "source": "weights:",
           "prefix": "voices"
+        }
+      },
+      "optional_tensors": {
+        "enrollment": {
+          "source": "weights:",
+          "prefix": "enrollment"
+        },
+        "voice_encoder": {
+          "source": "weights:",
+          "prefix": "voice_encoder"
         }
       }
     }

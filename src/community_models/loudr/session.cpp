@@ -1,11 +1,13 @@
 #include "engine/community_models/loudr/session.h"
 
+#include "engine/community_models/loudr/loudr_enroll.h"
 #include "engine/framework/debug/profiler.h"
 #include "engine/framework/runtime/options.h"
 
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <stdexcept>
 #include <vector>
@@ -115,13 +117,53 @@ runtime::RunMode LoudrSession::run_mode() const {
     return task_.mode;
 }
 
-void LoudrSession::prepare(const runtime::SessionPreparationRequest & request) {
-    if (request.voice.has_value() && request.voice->speaker.has_value() &&
-        request.voice->speaker->audio.has_value()) {
-        throw std::runtime_error(
-            "loudR does not support reference-audio voice cloning yet (enrollment is not "
-            "implemented) -- use one of the 64 built-in voices via the voice_id option");
+uint64_t LoudrSession::reference_audio_hash(const runtime::AudioBuffer & audio) const {
+    // FNV-1a over (sample rate, channels, samples): the cache key only has to
+    // distinguish references within one session, not be collision-proof.
+    uint64_t hash = 1469598103934665603ULL;
+    auto mix = [&hash](uint64_t byte) {
+        hash ^= byte;
+        hash *= 1099511628211ULL;
+    };
+    for (const auto & field : {static_cast<uint64_t>(audio.sample_rate),
+                               static_cast<uint64_t>(audio.channels)}) {
+        for (int shift = 0; shift < 64; shift += 8) {
+            mix(static_cast<uint64_t>((field >> shift) & 0xFF));
+        }
     }
+    for (float sample : audio.samples) {
+        uint64_t bits = 0;
+        std::memcpy(&bits, &sample, sizeof(float));
+        for (int shift = 0; shift < 64; shift += 8) {
+            mix((bits >> shift) & 0xFF);
+        }
+    }
+    return hash == 0 ? 1 : hash;
+}
+
+const LoudrVoiceProfile * LoudrSession::enrolled_voice(
+    const std::optional<runtime::VoiceCondition> & voice) {
+    if (!voice.has_value() || !voice->speaker.has_value() || !voice->speaker->audio.has_value()) {
+        return nullptr;
+    }
+    const auto & reference = *voice->speaker->audio;
+    const uint64_t key = reference_audio_hash(reference);
+    if (enrolled_profile_.has_value() && enrolled_profile_key_ == key) {
+        return &*enrolled_profile_;
+    }
+    if (!enroller_) {
+        enroller_ = std::make_unique<LoudrEnroller>(*assets_, execution_context());
+    }
+    auto result = enroller_->enroll(reference, "cloned");
+    enrolled_profile_ = std::move(result.profile);
+    enrolled_profile_key_ = key;
+    engine::debug::timing_log_scalar(
+        "loudr.enroll.reference_samples", static_cast<int64_t>(reference.samples.size()));
+    return &*enrolled_profile_;
+}
+
+void LoudrSession::prepare(const runtime::SessionPreparationRequest & request) {
+    (void) enrolled_voice(request.voice);
     if (!component_) {
         component_ =
             std::make_unique<LoudrTTSComponent>(assets_, execution_context(), s3gen_storage_);
@@ -168,8 +210,13 @@ runtime::TaskResult LoudrSession::synthesize(const runtime::TaskRequest & reques
             stream_event_sink()(event);
         };
     }
-    const auto outputs =
-        component_->generate(request.text_input->text, language, voice_id, config, window_sink);
+    // Reference-audio cloning takes precedence over voice_id when both are
+    // given (the reference is the more specific instruction); enrollment runs
+    // here as well as in prepare() so a run-only session still works.
+    const auto * enrolled = enrolled_voice(request.voice);
+    const auto outputs = enrolled != nullptr
+        ? component_->generate(request.text_input->text, language, *enrolled, config, window_sink)
+        : component_->generate(request.text_input->text, language, voice_id, config, window_sink);
 
     runtime::TaskResult result;
     result.audio_output = runtime::AudioBuffer{kSampleRate, 1, std::move(outputs.waveform)};

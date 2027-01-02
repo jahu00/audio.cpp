@@ -16,7 +16,10 @@ runtime::CapabilitySet capabilities(const LoudrAssets &) {
     out.supported_tasks.push_back(
         {runtime::VoiceTaskKind::Tts, {runtime::RunMode::Offline, runtime::RunMode::Streaming}});
     out.languages = {"en", "es", "de", "pt", "fr", "it", "pl", "nl", "sv", "da"};
-    out.supports_speaker_reference = false;
+    // Reference-audio cloning is supported whenever the package carries the
+    // enrollment weights; a package without them reports the capability and
+    // the session refuses the request with a reconversion hint.
+    out.supports_speaker_reference = true;
     out.supports_style_condition = false;
     return out;
 }
@@ -26,8 +29,8 @@ runtime::ModelMetadata metadata(const LoudrAssets &) {
     out.family = "loudr";
     out.description =
         "loudR-1: compact multilingual TTS (Llama-style T3 generator + conditional-flow S3Gen + HiFT "
-        "vocoder) with 64 built-in voices across ten languages. Voice cloning via enrollment is not "
-        "implemented yet.";
+        "vocoder) with 64 built-in voices across ten languages, plus reference-audio voice cloning "
+        "via loudkit's enrollment recipe.";
     return out;
 }
 

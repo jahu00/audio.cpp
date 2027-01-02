@@ -74,6 +74,15 @@ public:
         const LoudrGenerateConfig & config,
         const std::function<void(const std::vector<float> &)> & window_sink = {}) const;
 
+    // Same render for an already-resolved profile (reference-audio enrollment
+    // produces profiles with the same fields the built-in voices ship).
+    engine::codecs::s3gen::S3GenInferenceOutputs generate(
+        const std::string & text,
+        const std::string & language,
+        const LoudrVoiceProfile & profile,
+        const LoudrGenerateConfig & config,
+        const std::function<void(const std::vector<float> &)> & window_sink = {}) const;
+
     const std::vector<std::string> & voice_ids() const noexcept {
         return voice_ids_;
     }

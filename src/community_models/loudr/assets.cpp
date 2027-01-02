@@ -12,6 +12,10 @@ std::shared_ptr<const LoudrAssets> load_loudr_assets(const std::filesystem::path
     out->t3_weights = out->resources.open_tensor_source("t3");
     out->s3gen_weights = out->resources.open_tensor_source("s3gen");
     out->voices = out->resources.open_tensor_source("voices");
+    if (out->resources.has_tensor_source("enrollment")) {
+        out->enrollment = out->resources.open_tensor_source("enrollment");
+        out->voice_encoder = out->resources.open_tensor_source("voice_encoder");
+    }
     return out;
 }
 

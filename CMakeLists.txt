@@ -3386,6 +3386,7 @@ audiocpp_add_model(loudr
         src/community_models/loudr/components/loudr_postprocess.cpp
         src/community_models/loudr/components/loudr_sampler.cpp
         src/community_models/loudr/components/loudr_speechtext.cpp
+        src/community_models/loudr/loudr_enroll.cpp
         src/community_models/loudr/t3_weights.cpp
         src/community_models/loudr/t3_component.cpp
         src/community_models/loudr/text_tokenizer.cpp
@@ -3432,6 +3433,13 @@ target_link_libraries(loudr_postprocess PRIVATE engine_runtime)
 # Streaming probe: per-window event contract of the streaming session.
 add_executable(loudr_stream EXCLUDE_FROM_ALL tests/loudr/loudr_stream_main.cpp)
 target_link_libraries(loudr_stream PRIVATE engine_runtime ggml)
+# Enrollment parity probe: stage-by-stage diff against loudkit's committed
+# enrollment fixture (tests/loudr/fixtures/enrollment).
+add_executable(loudr_enroll EXCLUDE_FROM_ALL
+    tests/loudr/loudr_enroll_main.cpp
+    src/community_models/loudr/loudr_enroll.cpp)
+target_include_directories(loudr_enroll PRIVATE src/community_models/loudr)
+target_link_libraries(loudr_enroll PRIVATE engine_runtime)
 
 audiocpp_add_model(ace_step
     SOURCES

@@ -400,7 +400,15 @@ engine::codecs::s3gen::S3GenInferenceOutputs LoudrTTSComponent::generate(
     const std::string & voice_id,
     const LoudrGenerateConfig & config,
     const std::function<void(const std::vector<float> &)> & window_sink) const {
-    const auto & profile = voice(voice_id);
+    return generate(text, language, voice(voice_id), config, window_sink);
+}
+
+engine::codecs::s3gen::S3GenInferenceOutputs LoudrTTSComponent::generate(
+    const std::string & text,
+    const std::string & language,
+    const LoudrVoiceProfile & profile,
+    const LoudrGenerateConfig & config,
+    const std::function<void(const std::vector<float> &)> & window_sink) const {
 
     // loudkit's engine: split at prose boundaries into window-sized chunks
     // (frontend/chunking.py split_text), render each chunk under its own
