@@ -17,6 +17,8 @@
 
 #include "engine/framework/io/json.h"
 #include "components/loudr_chunking.h"
+#include "components/loudr_dates.h"
+#include "components/loudr_letters.h"
 #include "components/loudr_numbers.h"
 
 #include <cstdio>
@@ -78,9 +80,15 @@ int main(int argc, char ** argv) {
         return 2;
     }
     try {
+        const std::string numbers_json_text = read_file(numbers_path);
         const LoudrGrammarTable table =
             engine::community_models::loudr::components::loudr_parse_number_grammars(
-                read_file(numbers_path));
+                numbers_json_text);
+        const auto date_table =
+            engine::community_models::loudr::components::loudr_parse_date_rules(numbers_json_text);
+        const auto letter_tables =
+            engine::community_models::loudr::components::loudr_parse_letter_tables(
+                numbers_json_text);
         const auto cases = engine::io::json::parse(read_file(cases_path));
         using engine::io::json::Value;
         std::string out = "[\n";
@@ -136,6 +144,35 @@ int main(int argc, char ** argv) {
                         c.require("suffix").as_string(), c.require("count").as_i64(), language,
                         table);
                     result = word.has_value() ? *word : "<null>";
+                } else if (kind == "dates") {
+                    result = loudr_expand_dates(c.require("text").as_string(), language,
+                                                date_table, table);
+                } else if (kind == "ordinals") {
+                    result = loudr_expand_ordinals(c.require("text").as_string(), language,
+                                                   date_table, table);
+                } else if (kind == "ordinal") {
+                    const auto said = loudr_ordinal(c.require("value").as_i64(), language,
+                                                    date_table, table);
+                    result = said.has_value() ? *said : "<null>";
+                } else if (kind == "say_year") {
+                    result = loudr_say_year(c.require("value").as_i64(), language, date_table,
+                                            table);
+                } else if (kind == "month") {
+                    result = loudr_month_name(static_cast<int>(c.require("value").as_i64()),
+                                              language, date_table);
+                } else if (kind == "ordinal_day") {
+                    const bool oblique = c.find("oblique") != nullptr &&
+                                         c.require("oblique").as_bool();
+                    result = loudr_ordinal_day(static_cast<int>(c.require("value").as_i64()),
+                                               language, date_table, table, oblique);
+                } else if (kind == "spell") {
+                    result = loudr_spell_acronyms(c.require("text").as_string(), letter_tables,
+                                                  language);
+                } else if (kind == "spell_one") {
+                    const auto said = loudr_spell_acronym(letter_tables,
+                                                          c.require("text").as_string(),
+                                                          language);
+                    result = said.has_value() ? *said : "<null>";
                 } else {
                     throw std::runtime_error("unknown kind " + kind);
                 }

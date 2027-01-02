@@ -22,6 +22,8 @@ CONFORMANCE = LOUDKIT / "tests/data/conformance/numbers.json"
 HARNESS = REPO / "build/loudr/bin/loudr_numbers"
 
 sys.path.insert(0, str(LOUDKIT / "python"))
+from loudkit.frontend import dates as D  # noqa: E402
+from loudkit.frontend import letters as L  # noqa: E402
 from loudkit.frontend import numbers as N  # noqa: E402
 
 LANGUAGES = sorted(json.loads(NUMBERS_JSON.read_text())["languages"].keys())
@@ -124,6 +126,58 @@ def build_cases(rng: random.Random):
         cases.append({"kind": "scale", "language": language, "suffix": "k", "count": 1})
         cases.append({"kind": "scale", "language": language, "suffix": "K", "count": 5})
         cases.append({"kind": "scale", "language": language, "suffix": "m", "count": 2})
+
+    # Dates: numeric forms in every supported language, textual forms, years,
+    # ordinals, and acronym spelling.
+    date_texts = {
+        "en": ["See you on 12/03/2026.", "The year is 2026.", "On 3 April 2026 we left.",
+               "March 12, 2026 was a Friday.", "the 3rd of May", "I came 1st and 22nd.",
+               "ISO 2026-03-12 and 2026-03-12T09:30.", "31/02/2026 is not a date.",
+               "3/12/2026 stays.", "13/12/2026 reads.", "the 3 April minutes",
+               "Dr. Smith arrived on 12.03.2026."],
+        "de": ["Am 12.03.2026.", "Den 1. Mai 2026.", "Vom 3. bis 5. Juni.",
+               "Das Jahr 2026.", "12.03.2026."],
+        "pl": ["12 marca 2026.", "W dniu 12.03.2026.", "Roku 2026.", "2000 and 2001.",
+               "1999 and 1066."],
+        "es": ["El 12 de marzo de 2026.", "12/03/2026.", "El año 2026."],
+        "fr": ["Le 12 mars 2026.", "12/03/2026.", "L'année 2026."],
+        "sv": ["Den 12 mars 2026.", "12.03.2026.", "År 2026."],
+        "fi": ["12. maaliskuuta 2026.", "Vuonna 2026."],
+        "da": ["Den 12. marts 2026.", "År 2026."],
+        "no": ["Den 12. mars 2026.", "År 2026."],
+        "nl": ["Op 12 maart 2026.", "12-03-2026.", "Jaar 2026."],
+        "it": ["Il 12 marzo 2026.", "12/03/2026.", "L'anno 2026."],
+        "pt": ["A 12 de março de 2026.", "12/03/2026.", "O ano 2026."],
+    }
+    for language, chunk in date_texts.items():
+        for text in chunk:
+            cases.append({"kind": "dates", "language": language, "text": text})
+    for language in LANGUAGES:
+        for year in [1000, 1066, 1100, 1999, 2000, 2001, 2009, 2010, 2026, 2099, 2100, 2999]:
+            cases.append({"kind": "say_year", "language": language, "value": year})
+        for month in range(1, 13):
+            cases.append({"kind": "month", "language": language, "value": month})
+        for day in [1, 2, 3, 12, 31]:
+            cases.append({"kind": "ordinal_day", "language": language, "value": day})
+            cases.append({"kind": "ordinal_day", "language": language, "value": day,
+                          "oblique": True})
+    for value in [0, 1, 2, 3, 4, 5, 12, 13, 20, 21, 22, 31, 40, 52, 100, 101, 123, 999]:
+        cases.append({"kind": "ordinal", "language": "en", "value": value})
+        cases.append({"kind": "ordinals", "language": "en", "text": f"{value}th and {value}st"})
+    # Acronyms.
+    acronym_texts = [
+        "IT and PR and AI.", "NASA launched it.", "The radar and the SIM.",
+        "EUROPOL and NATO.", "ABCdef is not one.", "A is one letter.",
+        "IT, PR i AI.", "SIGGRAPH is too long.", "x ray.", "The CEO said IT.",
+        "AJ-TI test.", "dj and ceo.",
+    ]
+    for language in ["en", "pl", "de", "fi"]:
+        for text in acronym_texts:
+            cases.append({"kind": "spell", "language": language, "text": text})
+    for language in ["en", "pl", "de"]:
+        for word in ["IT", "PR", "AI", "CEO", "NASA", "nato", "aids", "X", "AB", "SIGGRAPH",
+                     "AJ", "DJ", "Q"]:
+            cases.append({"kind": "spell_one", "language": language, "text": word})
     return cases
 
 
@@ -152,6 +206,25 @@ def expected(case):
         if kind == "scale":
             value = N.scale_suffix_word(case["suffix"], case["count"], language)
             return {"value": value if value is not None else "<null>"}
+        if kind == "dates":
+            return {"value": D.expand_dates(case["text"], language)}
+        if kind == "ordinals":
+            return {"value": D.expand_ordinals(case["text"], language)}
+        if kind == "ordinal":
+            value = D.ordinal(case["value"], language)
+            return {"value": value if value is not None else "<null>"}
+        if kind == "say_year":
+            return {"value": D.say_year(case["value"], language)}
+        if kind == "month":
+            return {"value": D.month_name(case["value"], language)}
+        if kind == "ordinal_day":
+            return {"value": D.ordinal_day(case["value"], language,
+                                           oblique=case.get("oblique", False))}
+        if kind == "spell":
+            return {"value": L.spell_acronyms(case["text"], language)}
+        if kind == "spell_one":
+            value = L.spell_acronym(case["text"], language)
+            return {"value": value if value is not None else "<null>"}
     except Exception as exc:  # noqa: BLE001
         return {"error": True, "value": type(exc).__name__ + ": " + str(exc)}
     return {"error": True, "value": "unknown kind"}
@@ -168,7 +241,10 @@ def fuzz_text(rng: random.Random, language: str) -> str:
                   "2:5", "-45", "+1 555 123 4567", "+12345", "٣٤", "١٢,٥",
                   "123.45x", "1 000x", "a123", "123é", "IV", "IX", "XIV", "xiv",
                   "XXXX", "z.B.", "etc.", "Dr.", "Mr.", "Mrs.", "Ms.", "Prof.",
-                  "e.g.", "14.30", "14.30.45", "Uhr", "pm", "am"]
+                  "e.g.", "14.30", "14.30.45", "Uhr", "pm", "am",
+                  "12/03/2026", "2026-03-12", "12.03.2026", "3/12/2026", "13/12/2026",
+                  "2026-03-12T09:30", "31/02/2026", "3 April", "March 12", "2026",
+                  "1st", "22nd", "3rd", "IT", "PR", "AI", "NASA", "CEO", "nato"]
     words = ["the", "and", "Street", "North", "smith", "Smith", "OK", "x", "y",
              "Degree", "Euro", "zł", "chapter", "World War", "version", "call"]
     puncts = [" ", ".", ",", ":", ";", "!", "?", "\u00a0", "\u202f", "\t", "-",
@@ -197,7 +273,7 @@ def main():
         for language in LANGUAGES:
             for _ in range(args.fuzz):
                 text = fuzz_text(rng, language)
-                for kind in ("expand", "roman", "times", "abbrev"):
+                for kind in ("expand", "roman", "times", "abbrev", "dates", "spell"):
                     cases.append({"kind": kind, "language": language, "text": text})
     if args.limit:
         cases = cases[: args.limit]
