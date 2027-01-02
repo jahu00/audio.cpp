@@ -93,10 +93,15 @@ struct T3GenerateRequest {
     int64_t max_new_tokens = 256;
     bool stop_on_eos = true;
     bool do_sample = true;
-    float temperature = 0.8f;
+    // Sampling-law scalars are double: loudkit computes the law in numpy
+    // float64 and the postprocess detectors compare its outputs against
+    // thresholds pinned to 1e-9 relative -- a float round-trip of
+    // temperature/min_p/repetition_penalty shifts the stop probability into
+    // exactly that range (see components/loudr_sampler.h).
+    double temperature = 0.8;
     float top_p = 0.95f;
-    float min_p = 0.05f;
-    float repetition_penalty = 1.2f;
+    double min_p = 0.05;
+    double repetition_penalty = 1.2;
     float guidance_scale = 0.5f;
     // 64-bit: chunk seeds come from loudkit's _derive hash; the Philox noise
     // keys use both halves.
@@ -112,6 +117,12 @@ struct T3GenerateOutputs {
     std::vector<int32_t> predicted_tokens;
     int64_t token_count = 0;
     bool hit_eos = false;
+    // The sampler's running stop-token peak (loudkit sampler.eos_peak): the
+    // step of the highest post-filter stop probability seen above the EOS
+    // floor, and that probability. The postprocess detectors anchor two of
+    // their rules on it; (-1, 0.0) when nothing was observed.
+    int64_t eos_peak_at = -1;
+    double eos_peak_prob = 0.0;
     double prefix_cache_build_ms = 0.0;
     double decoder_cache_clone_ms = 0.0;
     double prefill_runner_ms = 0.0;

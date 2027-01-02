@@ -3,6 +3,8 @@
 #include "engine/framework/debug/profiler.h"
 #include "engine/framework/runtime/options.h"
 
+#include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace engine::community_models::loudr {
@@ -11,18 +13,36 @@ namespace {
 
 constexpr int32_t kSampleRate = 24000;
 
+// Double, not runtime::parse_float_option: the sampling law runs in the
+// reference's float64 and a float round-trip of 0.8/0.05/1.2 moves the stop
+// probability into the range the postprocess detectors resolve (see
+// components/loudr_sampler.h).
+double parse_double_option(
+    const std::unordered_map<std::string, std::string> & options,
+    const char * key) {
+    const auto it = options.find(key);
+    if (it == options.end() || it->second.empty()) {
+        throw std::runtime_error(std::string("loudR option requires a value: ") + key);
+    }
+    const double value = std::strtod(it->second.c_str(), nullptr);
+    if (!std::isfinite(value)) {
+        throw std::runtime_error("loudR option must be a finite number: " + std::string(key));
+    }
+    return value;
+}
+
 LoudrGenerateConfig make_generate_config(
     const std::unordered_map<std::string, std::string> & options,
     const LoudrGenerateConfig & defaults) {
     LoudrGenerateConfig config = defaults;
-    if (const auto value = runtime::parse_float_option(options, {"temperature"})) {
-        config.temperature = *value;
+    if (options.count("temperature") != 0 && !options.at("temperature").empty()) {
+        config.temperature = parse_double_option(options, "temperature");
     }
-    if (const auto value = runtime::parse_float_option(options, {"min_p"})) {
-        config.min_p = *value;
+    if (options.count("min_p") != 0 && !options.at("min_p").empty()) {
+        config.min_p = parse_double_option(options, "min_p");
     }
-    if (const auto value = runtime::parse_float_option(options, {"repetition_penalty"})) {
-        config.repetition_penalty = *value;
+    if (options.count("repetition_penalty") != 0 && !options.at("repetition_penalty").empty()) {
+        config.repetition_penalty = parse_double_option(options, "repetition_penalty");
     }
     if (const auto value = runtime::parse_u32_option(options, {"max_tokens"})) {
         config.max_tokens = *value;

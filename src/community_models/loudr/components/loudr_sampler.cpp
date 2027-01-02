@@ -106,7 +106,8 @@ uint64_t loudr_derive_seed(uint64_t seed, uint64_t stream) {
 int32_t loudr_sample(
     const std::vector<float> & logits,
     const std::vector<int32_t> & generated_ids,
-    const LoudrSamplingParams & params) {
+    const LoudrSamplingParams & params,
+    LoudrEosObservation * eos_out) {
     const int64_t vocab = static_cast<int64_t>(logits.size());
     // The step index and the EOS floor count tokens generated in this window;
     // a chunk prefix was seen but not generated (loudkit's _draw uses
@@ -128,11 +129,10 @@ int32_t loudr_sample(
     double max_score = -std::numeric_limits<double>::infinity();
     for (int64_t i = 0; i < vocab; ++i) {
         double z = static_cast<double>(logits[static_cast<size_t>(i)]);
-        if (seen[static_cast<size_t>(i)] != 0 && params.repetition_penalty != 1.0f) {
-            const double penalty = static_cast<double>(params.repetition_penalty);
-            z = z > 0.0 ? z / penalty : z * penalty;
+        if (seen[static_cast<size_t>(i)] != 0 && params.repetition_penalty != 1.0) {
+            z = z > 0.0 ? z / params.repetition_penalty : z * params.repetition_penalty;
         }
-        const double s = params.temperature != 0.0f ? z / static_cast<double>(params.temperature) : z;
+        const double s = params.temperature != 0.0 ? z / params.temperature : z;
         scaled[static_cast<size_t>(i)] = s;
         if (s > max_score) {
             max_score = s;
@@ -148,14 +148,39 @@ int32_t loudr_sample(
     // min-p in logit space: keep s >= max(s) + log(min_p). Silence tokens stay
     // available even when min-p would drop them.
     std::vector<char> keep(static_cast<size_t>(vocab), 0);
-    const bool use_min_p = params.min_p > 0.0f;
-    const double min_p_cutoff = use_min_p ? max_score + std::log(static_cast<double>(params.min_p)) : 0.0;
+    const bool use_min_p = params.min_p > 0.0;
+    const double min_p_cutoff = use_min_p ? max_score + std::log(params.min_p) : 0.0;
     for (int64_t i = 0; i < vocab; ++i) {
         keep[static_cast<size_t>(i)] = !use_min_p || scaled[static_cast<size_t>(i)] >= min_p_cutoff;
     }
     for (int32_t token : params.silence_token_ids) {
         if (token >= 0 && token < static_cast<int32_t>(vocab)) {
             keep[static_cast<size_t>(token)] = 1;
+        }
+    }
+
+    // The stop-token observation (loudkit sampler._observe_eos): never changes
+    // the draw. Above the floor, the stop token's share of the kept weights --
+    // exp(s - max) summed over the kept entries in ascending index order (the
+    // reference accumulates left to right, not pairwise), numerator ungated by
+    // keep. A masked (-inf) stop reports zero and is not recorded.
+    if (eos_out != nullptr) {
+        eos_out->observed = false;
+        if (generated_count > params.eos_floor && params.stop_token >= 0 &&
+            params.stop_token < static_cast<int32_t>(vocab)) {
+            double total = 0.0;
+            for (int64_t i = 0; i < vocab; ++i) {
+                if (keep[static_cast<size_t>(i)]) {
+                    total += std::exp(scaled[static_cast<size_t>(i)] - max_score);
+                }
+            }
+            if (total > 0.0) {
+                const double stop_weight =
+                    std::exp(scaled[static_cast<size_t>(params.stop_token)] - max_score);
+                eos_out->observed = true;
+                eos_out->step = generated_count;
+                eos_out->prob = stop_weight / total;
+            }
         }
     }
 

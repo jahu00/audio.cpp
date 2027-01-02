@@ -766,12 +766,25 @@ T3GenerateOutputs T3InferenceComponent::generate_speech_tokens(const T3GenerateR
             // the EOS floor count only this window's generated tokens.
             sampling_params.step_offset = static_cast<int64_t>(prefix_count);
             sampling_params.seed = request.seed;
-            next_token = components::loudr_sample(step_logits, generated_ids, sampling_params);
+            // The stop-token observation feeds the running eos_peak (the
+            // postprocess detectors' anchor); it never perturbs the draw.
+            components::LoudrEosObservation eos_observation;
+            next_token = components::loudr_sample(
+                step_logits, generated_ids, sampling_params, &eos_observation);
+            if (eos_observation.observed && eos_observation.prob > outputs.eos_peak_prob) {
+                outputs.eos_peak_prob = eos_observation.prob;
+                outputs.eos_peak_at = eos_observation.step;
+            }
         } else {
-            apply_repetition_penalty_in_place(step_logits, generated_ids, request.repetition_penalty, sampling_mask);
-            if (request.temperature != 1.0f) {
+            // The greedy path keeps its float logits arithmetic; only the
+            // sampling law needs the double constants.
+            apply_repetition_penalty_in_place(
+                step_logits, generated_ids,
+                static_cast<float>(request.repetition_penalty), sampling_mask);
+            if (request.temperature != 1.0) {
+                const float temperature = static_cast<float>(request.temperature);
                 for (float & value : step_logits) {
-                    value /= request.temperature;
+                    value /= temperature;
                 }
             }
             next_token = sample_from_logits(step_logits, false, rng);

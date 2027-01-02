@@ -3383,6 +3383,7 @@ audiocpp_add_model(loudr
         src/community_models/loudr/components/loudr_edge_fade.cpp
         src/community_models/loudr/components/loudr_letters.cpp
         src/community_models/loudr/components/loudr_numbers.cpp
+        src/community_models/loudr/components/loudr_postprocess.cpp
         src/community_models/loudr/components/loudr_sampler.cpp
         src/community_models/loudr/components/loudr_speechtext.cpp
         src/community_models/loudr/t3_weights.cpp
@@ -3420,6 +3421,14 @@ add_executable(loudr_numbers EXCLUDE_FROM_ALL
     src/community_models/loudr/components/loudr_speechtext.cpp)
 target_include_directories(loudr_numbers PRIVATE src/community_models/loudr)
 target_link_libraries(loudr_numbers PRIVATE engine_runtime utf8proc_vendor)
+# Postprocess-detector port harness: diffed against loudkit's postprocess.py
+# (conformance fixture) plus the sampler's eos_peak vectors.
+add_executable(loudr_postprocess EXCLUDE_FROM_ALL
+    tests/loudr/loudr_postprocess_main.cpp
+    src/community_models/loudr/components/loudr_postprocess.cpp
+    src/community_models/loudr/components/loudr_sampler.cpp)
+target_include_directories(loudr_postprocess PRIVATE src/community_models/loudr)
+target_link_libraries(loudr_postprocess PRIVATE engine_runtime)
 
 audiocpp_add_model(ace_step
     SOURCES

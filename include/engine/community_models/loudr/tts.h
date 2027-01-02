@@ -18,12 +18,17 @@ namespace engine::community_models::loudr {
 
 namespace components {
 struct LoudrFunnelData;
+struct LoudrPostprocessConfig;
 }  // namespace components
 
 struct LoudrGenerateConfig {
-    float temperature = 0.8f;
-    float min_p = 0.05f;
-    float repetition_penalty = 1.2f;
+    // Double: the sampling law runs in the reference's float64 (see
+    // components/loudr_sampler.h); a float round-trip of these constants
+    // moves the sampler's stop probability into the range the postprocess
+    // detectors' thresholds resolve.
+    double temperature = 0.8;
+    double min_p = 0.05;
+    double repetition_penalty = 1.2;
     int64_t max_tokens = 255;
     // 64-bit: long-form chunking derives per-chunk seeds with loudkit's
     // _derive hash, and the Philox noise keys use both halves.
@@ -35,7 +40,7 @@ struct LoudrGenerateConfig {
     // max(min_tokens_floor, n_text_tokens * min_tokens_text_ratio)).
     std::vector<int32_t> silence_token_ids;
     int64_t min_tokens_floor = 10;
-    float min_tokens_text_ratio = 1.2f;
+    double min_tokens_text_ratio = 1.2;
 };
 
 // Orchestrates the loudR-1 pipeline for built-in voices:
@@ -85,16 +90,20 @@ private:
         bool hit_window_cap = false;
     };
 
-    // One window end to end: tokens -> strip -> static-window flow -> vocoder
-    // -> edge fade. `chunk_seed` is the window's loudkit seed (the chunk seed
-    // itself; flow/vocoder derive from it inside).
+    // One window end to end: tokens (with the postprocess inspect/retry/trim
+    // ladder) -> strip -> static-window flow -> vocoder -> edge fade.
+    // `chunk_seed` is the window's loudkit seed (the chunk seed itself; flow/
+    // vocoder derive from it inside, and retry attempts re-roll only the
+    // token generation under derived seeds). `is_terminal` marks the passage's
+    // last chunk -- several detectors only fire on terminal chunks.
     WindowAudio render_window(
         const std::string & text,
         const std::string & language,
         const LoudrVoiceProfile & profile,
         const LoudrGenerateConfig & config,
         uint64_t chunk_seed,
-        const std::vector<int32_t> & prefix) const;
+        const std::vector<int32_t> & prefix,
+        bool is_terminal) const;
 
     // loudkit windows_for_chunk: one window, or two when the chunk filled its
     // window and cap_resplit is "word" (both halves derive from the chunk
@@ -106,7 +115,8 @@ private:
         const LoudrGenerateConfig & config,
         int64_t index,
         uint64_t seed,
-        const std::vector<int32_t> & prefix) const;
+        const std::vector<int32_t> & prefix,
+        bool is_terminal) const;
 
     std::shared_ptr<const LoudrAssets> assets_;
     std::shared_ptr<const LoudrTextFrontend> frontend_;
@@ -136,10 +146,10 @@ private:
     std::vector<std::string> chunk_split_on_ = {". ", "! ", "? ", "; ", ", "};
     double edge_fade_seconds_ = 0.0;
     int64_t sample_rate_ = 24000;
-    // Postprocess length ceiling (manifest postprocess): generation stops at
-    // int(n_text_tokens * ratio) + slack tokens whatever the model thinks.
-    double ceiling_speech_per_text_token_ = 4.0;
-    int64_t ceiling_slack_tokens_ = 40;
+    // The postprocess detectors' preset (manifest postprocess block over the
+    // shipped defaults): the length ceiling, the inspect()/retry/trim ladder
+    // and every threshold they compare against. Loaded once at init.
+    std::unique_ptr<components::LoudrPostprocessConfig> postprocess_;
     int64_t window_max_speech_tokens_ = 255;
     std::vector<std::string> voice_ids_;
     mutable std::unordered_map<std::string, LoudrVoiceProfile> voice_cache_;

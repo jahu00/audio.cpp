@@ -26,10 +26,6 @@ model tree until it carries that full backend coverage. Not yet supported:
 - **Voice cloning** via reference audio — the 64 shipped voice profiles are the
   only voices; a cloning request fails with a clear error.
 - **Streaming** — offline synthesis only.
-- **Postprocess detectors** — loudkit's inspect/retry/trim pass (trailing-filler
-  trims, echo/dropout retries) is not ported. Clean renders are unaffected; on
-  texts where loudkit's trim would cut a trailing pause the token streams differ
-  by the trimmed tail (audio.cpp speaks everything the model generated).
 
 ## Packaging: convert the upstream checkpoint
 
@@ -182,7 +178,8 @@ Validated against loudkit 0.2.0 on CPU (same seed → same output):
   passage); waveform correlation 0.9997–0.9998 against the CPU render at the
   default `f32` storage (with `loudr.weight_type=native` the GPU flow runs at
   reduced precision — see the session option table above). A→B→A batch runs
-  are bit-identical in-session and against fresh processes.
+  are bit-identical in-session and against fresh processes. The nine-chunk
+  trim-mode parity case above also renders token-identical on Vulkan.
 - **loudr-1-turbo** (`fusion_mtp2`): identical token streams to loudkit —
   77/77 tokens (39 decode pairs) for a single-sentence emma case, exercising
   the pair invariants (one position per pair, either head may stop, sampler
@@ -195,10 +192,19 @@ Validated against loudkit 0.2.0 on CPU (same seed → same output):
   tokens (2 chunks, per-token prefix carry) for the base model. Waveform
   correlations 0.9998–0.9999. The chunker itself matches loudkit's
   `split_text` on every test input (including a 13-chunk passage). A
-  nine-chunk number/date-heavy passage matches 1133/1133 tokens against
-  loudkit with loudkit's postprocess detectors disabled; with them on,
-  loudkit trims a three-token trailing pause that audio.cpp speaks in full
-  (the unported-detectors note above).
+  nine-chunk number/date-heavy passage matches 1132/1132 tokens against
+  loudkit's default (trim-mode) output.
+- **Postprocess detectors**: loudkit's inspect/retry/trim layer is ported
+  (`components/loudr_postprocess.*` — trailing-filler, terminal-echo,
+  desperation, ended-tail, repetition-loop, stall and dropout detectors, the
+  condemned-window retry ladder under derived seeds, and the trailing trim),
+  parity-verified against loudkit's shared conformance fixture and eos_peak
+  vectors: 1,619 cases including 1,500 fuzz, 0 mismatches
+  (`tests/loudr/loudr_postprocess_compare.py`). The sampler now also tracks
+  the stop-token probability peak the detectors anchor on; the sampling-law
+  scalars run in double end to end (loudkit computes the law in numpy
+  float64 — a float round-trip moves the stop probability into the range the
+  detector thresholds resolve).
 
 One known upstream variance: loudkit's torch-CPU backend runs T3 in fp16, whose
 logits differ from its fp32 ONNX export by up to ~3.0 — close sampled calls can

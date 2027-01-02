@@ -2,6 +2,7 @@
 
 #include "components/loudr_chunking.h"
 #include "components/loudr_edge_fade.h"
+#include "components/loudr_postprocess.h"
 #include "components/loudr_sampler.h"
 #include "components/loudr_speechtext.h"
 
@@ -11,14 +12,17 @@
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
+#include <unordered_set>
 
 namespace engine::community_models::loudr {
 
 namespace {
 
-constexpr int32_t kSpeechVocabSize = 6561;  // ids below the start marker are acoustic codebook ids
-constexpr float kEmotionNeutral = 0.5f;     // loudkit's EMOTION_NEUTRAL
+constexpr int32_t kSpeechVocabSize = 6561;   // ids below the start marker are acoustic codebook ids
+constexpr int32_t kStopSpeechToken = 6562;   // loudkit's stop_speech_token
+constexpr float kEmotionNeutral = 0.5f;      // loudkit's EMOTION_NEUTRAL
 
 engine::codecs::s3gen::S3GenInferenceOutputs synthesize_waveform(
     engine::codecs::s3gen::S3GenRuntime & s3gen,
@@ -194,14 +198,16 @@ LoudrTTSComponent::LoudrTTSComponent(
     try {
         const auto manifest = assets_->resources.parse_json("manifest");
         if (const auto * sampling = manifest.find("sampling_defaults"); sampling != nullptr) {
+            // as_number(), not as_f32(): the sampling law runs in the
+            // reference's float64 (see components/loudr_sampler.h).
             if (const auto * v = sampling->find("temperature"); v != nullptr) {
-                manifest_defaults_.temperature = v->as_f32();
+                manifest_defaults_.temperature = v->as_number();
             }
             if (const auto * v = sampling->find("min_p"); v != nullptr) {
-                manifest_defaults_.min_p = v->as_f32();
+                manifest_defaults_.min_p = v->as_number();
             }
             if (const auto * v = sampling->find("repetition_penalty"); v != nullptr) {
-                manifest_defaults_.repetition_penalty = v->as_f32();
+                manifest_defaults_.repetition_penalty = v->as_number();
             }
             if (const auto * v = sampling->find("max_new_tokens"); v != nullptr) {
                 manifest_defaults_.max_tokens = v->as_i64();
@@ -226,7 +232,7 @@ LoudrTTSComponent::LoudrTTSComponent(
                 manifest_defaults_.min_tokens_floor = v->as_i64();
             }
             if (const auto * v = eos->find("min_tokens_text_ratio"); v != nullptr) {
-                manifest_defaults_.min_tokens_text_ratio = v->as_f32();
+                manifest_defaults_.min_tokens_text_ratio = v->as_number();
             }
         }
         if (const auto * window = manifest.find("window"); window != nullptr) {
@@ -263,12 +269,65 @@ LoudrTTSComponent::LoudrTTSComponent(
         if (const auto * fade = manifest.find("edge_fade_seconds"); fade != nullptr && fade->is_number()) {
             edge_fade_seconds_ = fade->as_f32();
         }
+        // The postprocess detectors' preset: every threshold the shipped
+        // checkpoints override, over the loudkit dataclass defaults baked into
+        // LoudrPostprocessConfig. The manifests carry the ceiling, filler, echo
+        // and desperation constants; the repetition/stall/census knobs are
+        // defaults (the censuses are empty, so the run rules read the
+        // sampler's silence list).
+        postprocess_ = std::make_unique<components::LoudrPostprocessConfig>();
         if (const auto * pp = manifest.find("postprocess"); pp != nullptr) {
-            if (const auto * v = pp->find("ceiling_speech_per_text_token"); v != nullptr && v->is_number()) {
-                ceiling_speech_per_text_token_ = v->as_f32();
+            // as_number(), not as_f32(): the detector thresholds are compared
+            // against sampler probabilities in double precision, and a float
+            // round-trip could flip a boundary case (echo_weak is 0.003).
+            auto set_f64 = [pp](const char * key, double & target) {
+                if (const auto * v = pp->find(key); v != nullptr && v->is_number()) {
+                    target = v->as_number();
+                }
+            };
+            auto set_i64 = [pp](const char * key, int64_t & target) {
+                if (const auto * v = pp->find(key); v != nullptr && v->is_number()) {
+                    target = v->as_i64();
+                }
+            };
+            if (const auto * v = pp->find("mode"); v != nullptr && v->is_string()) {
+                postprocess_->mode = v->as_string();
             }
-            if (const auto * v = pp->find("ceiling_slack_tokens"); v != nullptr && v->is_number()) {
-                ceiling_slack_tokens_ = v->as_i64();
+            set_f64("ceiling_speech_per_text_token", postprocess_->ceiling_speech_per_text_token);
+            set_i64("ceiling_slack_tokens", postprocess_->ceiling_slack_tokens);
+            set_f64("trailing_filler_threshold", postprocess_->trailing_filler_threshold);
+            set_i64("trailing_silence_run_tokens", postprocess_->trailing_silence_run_tokens);
+            set_f64("desperation_band_ratio", postprocess_->desperation_band_ratio);
+            set_i64("desperation_band_floor", postprocess_->desperation_band_floor);
+            set_f64("filler_min_eos_probability", postprocess_->filler_min_eos_probability);
+            set_f64("desperation_speech_per_text_token",
+                    postprocess_->desperation_speech_per_text_token);
+            set_i64("desperation_min_text_tokens", postprocess_->desperation_min_text_tokens);
+            set_f64("desperation_min_keep_per_text_token",
+                    postprocess_->desperation_min_keep_per_text_token);
+            set_i64("ended_tail_silence_run", postprocess_->ended_tail_silence_run);
+            set_i64("ended_tail_blip_max", postprocess_->ended_tail_blip_max);
+            set_i64("ended_tail_word_max", postprocess_->ended_tail_word_max);
+            set_i64("filler_max_speech_after_run", postprocess_->filler_max_speech_after_run);
+            set_i64("ended_tail_keep", postprocess_->ended_tail_keep);
+            set_f64("echo_strong_eos_probability", postprocess_->echo_strong_eos_probability);
+            set_i64("echo_strong_max_tail", postprocess_->echo_strong_max_tail);
+            set_i64("echo_strong_min_position_pct", postprocess_->echo_strong_min_position_pct);
+            set_f64("echo_weak_eos_probability", postprocess_->echo_weak_eos_probability);
+            set_i64("echo_weak_max_tail", postprocess_->echo_weak_max_tail);
+            set_i64("echo_weak_min_position_pct", postprocess_->echo_weak_min_position_pct);
+            set_i64("retry_max_attempts", postprocess_->retry_max_attempts);
+            set_f64("pacing_tolerance", postprocess_->pacing_tolerance);
+            set_i64("repetition_max_period", postprocess_->repetition_max_period);
+            set_i64("repetition_min_cycles", postprocess_->repetition_min_cycles);
+            set_i64("dropout_min_tokens", postprocess_->dropout_min_tokens);
+            set_i64("stall_run_tokens", postprocess_->stall_run_tokens);
+            set_i64("repetition_min_span", postprocess_->repetition_min_span);
+            if (const auto * v = pp->find("repetition_resume"); v != nullptr && v->is_string()) {
+                postprocess_->repetition_resume = v->as_string();
+            }
+            if (const auto * v = pp->find("repetition_silence"); v != nullptr && v->is_string()) {
+                postprocess_->repetition_silence = v->as_string();
             }
         }
         if (const auto * sr = manifest.find("sample_rate"); sr != nullptr && sr->is_number()) {
@@ -373,8 +432,12 @@ engine::codecs::s3gen::S3GenInferenceOutputs LoudrTTSComponent::generate(
         // chunks derive one (_STREAM_CHUNK = 16).
         const uint64_t chunk_seed =
             index == 0 ? config.seed : components::loudr_derive_seed(config.seed, 16 + index);
+        // loudkit stream.pipelined: is_terminal marks the passage's last
+        // chunk; several postprocess detectors only fire on terminal chunks.
+        const bool is_terminal = chunk_index + 1 == chunks.size();
         auto windows = windows_for_chunk(
-            chunks[chunk_index], language, profile, config, index, chunk_seed, prefix);
+            chunks[chunk_index], language, profile, config, index, chunk_seed, prefix,
+            is_terminal);
         for (auto & window : windows) {
             waveform.insert(waveform.end(), window.waveform.begin(), window.waveform.end());
         }
@@ -397,10 +460,12 @@ std::vector<LoudrTTSComponent::WindowAudio> LoudrTTSComponent::windows_for_chunk
     const LoudrGenerateConfig & config,
     int64_t index,
     uint64_t seed,
-    const std::vector<int32_t> & prefix) const {
-    (void)index;  // only the detectors consult it; not ported yet
+    const std::vector<int32_t> & prefix,
+    bool is_terminal) const {
+    (void)index;  // only the warnings quote it
     const std::string chunk_text = components::loudr_codepoints_to_utf8(chunk);
-    WindowAudio window = render_window(chunk_text, language, profile, config, seed, prefix);
+    WindowAudio window =
+        render_window(chunk_text, language, profile, config, seed, prefix, is_terminal);
     if (!window.hit_window_cap) {
         return {std::move(window)};
     }
@@ -420,12 +485,15 @@ std::vector<LoudrTTSComponent::WindowAudio> LoudrTTSComponent::windows_for_chunk
                      static_cast<long long>(window_max_speech_tokens_));
         return {std::move(window)};
     }
+    // loudkit windows_for_chunk: the first half is never terminal; the second
+    // keeps the chunk's terminal flag.
     WindowAudio first = render_window(components::loudr_codepoints_to_utf8(first_codepoints),
                                       language,
                                       profile,
                                       config,
                                       seed,
-                                      prefix);
+                                      prefix,
+                                      /*is_terminal=*/false);
     const auto second_prefix = components::loudr_carry_pair_aligned(
         first.speech, chunk_prefix_tokens_, t3_weights_->fusion);
     WindowAudio second = render_window(
@@ -434,7 +502,8 @@ std::vector<LoudrTTSComponent::WindowAudio> LoudrTTSComponent::windows_for_chunk
         profile,
         config,
         components::loudr_derive_seed(seed, 4096),
-        second_prefix);
+        second_prefix,
+        is_terminal);
     if (first.hit_window_cap || second.hit_window_cap) {
         std::fprintf(stderr,
                      "warning: loudr chunk %lld still hit the %lld-token window after "
@@ -451,21 +520,27 @@ LoudrTTSComponent::WindowAudio LoudrTTSComponent::render_window(
     const LoudrVoiceProfile & profile,
     const LoudrGenerateConfig & config,
     uint64_t chunk_seed,
-    const std::vector<int32_t> & prefix) const {
+    const std::vector<int32_t> & prefix,
+    bool is_terminal) const {
     WindowAudio result;
+    const components::LoudrPostprocessConfig & pp = *postprocess_;
+
     T3GenerateRequest request;
     request.speaker_embedding = profile.speaker_embedding;
     request.cond_prompt_speech_tokens = profile.cond_prompt_tokens;
     request.emotion_adv = {kEmotionNeutral};
     request.text_tokens = frontend_->encode(text, language);
     // loudkit's postprocess ceiling (ceiling_for): generation stops at
-    // int(n_text_tokens * ratio) + slack tokens whatever the model thinks.
-    const int64_t ceiling = std::min<int64_t>(
-        window_max_speech_tokens_,
-        static_cast<int64_t>(static_cast<double>(request.text_tokens.size()) *
-                                 ceiling_speech_per_text_token_) +
-            ceiling_slack_tokens_);
-    request.max_new_tokens = std::min(config.max_tokens, ceiling);
+    // int(n_text_tokens * ratio) + slack tokens whatever the model thinks --
+    // and only when the detectors are on (mode "off" leaves the raw cap).
+    int64_t cap = config.max_tokens;
+    if (pp.mode != "off") {
+        cap = std::min<int64_t>(
+            cap,
+            components::loudr_ceiling_for(
+                static_cast<int64_t>(request.text_tokens.size()), pp, window_max_speech_tokens_));
+    }
+    request.max_new_tokens = cap;
     request.initial_speech_tokens = prefix;
     request.temperature = config.temperature;
     request.min_p = config.min_p;
@@ -481,21 +556,117 @@ LoudrTTSComponent::WindowAudio LoudrTTSComponent::render_window(
         static_cast<int64_t>(static_cast<double>(request.text_tokens.size()) *
                              config.min_tokens_text_ratio));
     request.guidance_scale = 0.0f;  // single-path: no CFG.
+    const int64_t text_token_count = static_cast<int64_t>(request.text_tokens.size());
 
-    const auto t3_outputs = t3_->generate_speech_tokens(request);
+    // loudkit window.generate_window: one committed row per attempt -- every
+    // generated token with the stop marker popped when it ended the row. The
+    // detectors index into the raw row, so nothing is renumbered before them.
+    struct GeneratedRow {
+        std::vector<int32_t> tokens;
+        bool ended = false;
+        int64_t eos_peak_at = -1;
+        double eos_peak_prob = 0.0;
+    };
+    auto generate_row = [&](uint64_t gen_seed) {
+        T3GenerateRequest row_request = request;
+        row_request.seed = gen_seed;
+        auto outputs = t3_->generate_speech_tokens(row_request);
+        GeneratedRow row;
+        row.tokens = std::move(outputs.predicted_tokens);
+        row.ended = !row.tokens.empty() && row.tokens.back() == kStopSpeechToken;
+        if (row.ended) {
+            row.tokens.pop_back();
+        }
+        row.eos_peak_at = outputs.eos_peak_at;
+        row.eos_peak_prob = outputs.eos_peak_prob;
+        return row;
+    };
+
+    GeneratedRow row = generate_row(chunk_seed);
+    components::LoudrInspection verdict;
+    bool hit_cap = false;
+    bool hit_window = false;
+    {
+        struct Attempt {
+            std::vector<int32_t> tokens;
+            components::LoudrInspection verdict;
+            bool hit_cap = false;
+            bool hit_window = false;
+            int64_t silence_count = 0;
+        };
+        std::optional<Attempt> best;
+        // dead_air: the render census when a checkpoint ships one, else the
+        // sampler's silence list (both shipped checkpoints: the latter).
+        const std::vector<int32_t> & dead_air =
+            !pp.silence_render_ids.empty() ? pp.silence_render_ids : request.silence_token_ids;
+        int64_t attempt = 0;
+        while (true) {
+            // Both flags read the row the window shipped: "the window has to
+            // be what stopped it, not the length ceiling".
+            hit_cap = !row.ended && static_cast<int64_t>(row.tokens.size()) >= cap;
+            hit_window =
+                !row.ended && static_cast<int64_t>(row.tokens.size()) >= window_max_speech_tokens_;
+            components::LoudrInspectArgs args;
+            args.text_token_count = text_token_count;
+            args.min_tokens = request.eos_floor;
+            args.eos_peak_at = row.eos_peak_at;
+            args.eos_peak_prob = row.eos_peak_prob;
+            args.ended = row.ended;
+            args.is_terminal = is_terminal;
+            args.hit_ceiling = hit_cap;
+            args.silence = &request.silence_token_ids;
+            verdict = components::loudr_inspect(row.tokens, args, pp);
+            const bool condemned = verdict.reason == "dropout" || verdict.suspect;
+            if (!condemned || pp.mode == "off") {
+                break;
+            }
+            // A condemned window re-rolls under a derived seed; the attempt
+            // that ships is the one with the fewest true-silence tokens,
+            // earliest on a tie (strict <).
+            int64_t silence_count = 0;
+            {
+                const std::unordered_set<int32_t> dead(dead_air.begin(), dead_air.end());
+                for (const int32_t token : row.tokens) {
+                    if (dead.count(token) != 0) {
+                        ++silence_count;
+                    }
+                }
+            }
+            if (!best.has_value() || silence_count < best->silence_count) {
+                best = Attempt{row.tokens, verdict, hit_cap, hit_window, silence_count};
+            }
+            if (attempt >= pp.retry_max_attempts) {
+                row.tokens = std::move(best->tokens);
+                verdict = best->verdict;
+                hit_cap = best->hit_cap;
+                hit_window = best->hit_window;
+                break;
+            }
+            ++attempt;
+            row = generate_row(components::loudr_derive_seed(chunk_seed, 8 + attempt));
+        }
+    }
+
+    // mode "trim" applies the verdict's cut; "report" attaches it without
+    // acting (loudkit generate_window).
+    std::vector<int32_t> gen = std::move(row.tokens);
+    if (pp.mode == "trim" && verdict.keep < static_cast<int64_t>(gen.size())) {
+        gen.resize(static_cast<size_t>(verdict.keep));
+    }
 
     if (std::getenv("LOUDR_DEBUG_TOKENS") != nullptr) {
-        std::fprintf(stderr, "[loudr] predicted tokens (%zu):", t3_outputs.predicted_tokens.size());
-        for (const int32_t token : t3_outputs.predicted_tokens) {
+        std::fprintf(stderr, "[loudr] predicted tokens (%zu):", gen.size());
+        for (const int32_t token : gen) {
             std::fprintf(stderr, " %d", token);
         }
         std::fprintf(stderr, "\n");
     }
 
-    // loudkit's strip_specials(): keep ids below the start marker.
+    // loudkit's strip_specials(): keep ids below the start marker. It runs
+    // after the trim -- the detectors saw the raw row.
     std::vector<int32_t> speech_tokens;
-    speech_tokens.reserve(t3_outputs.predicted_tokens.size());
-    for (const int32_t token : t3_outputs.predicted_tokens) {
+    speech_tokens.reserve(gen.size());
+    for (const int32_t token : gen) {
         if (token >= 0 && token < kSpeechVocabSize) {
             speech_tokens.push_back(token);
         }
@@ -504,9 +675,7 @@ LoudrTTSComponent::WindowAudio LoudrTTSComponent::render_window(
         throw std::runtime_error("loudR T3 generated no speech tokens");
     }
     result.speech = std::move(speech_tokens);
-    // loudkit: hit_window = not ended and len(gen) >= window.max_speech_tokens.
-    result.hit_window_cap = !t3_outputs.hit_eos &&
-        static_cast<int64_t>(t3_outputs.predicted_tokens.size()) >= window_max_speech_tokens_;
+    result.hit_window_cap = hit_window;
 
     engine::codecs::s3gen::S3GenConditioning ref;
     // loudkit's window recipe (models/windowing.py frame_windows): with a
