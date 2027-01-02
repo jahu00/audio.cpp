@@ -108,6 +108,11 @@ int32_t loudr_sample(
     const std::vector<int32_t> & generated_ids,
     const LoudrSamplingParams & params) {
     const int64_t vocab = static_cast<int64_t>(logits.size());
+    // The step index and the EOS floor count tokens generated in this window;
+    // a chunk prefix was seen but not generated (loudkit's _draw uses
+    // len(out), which excludes the prefix).
+    const int64_t generated_count =
+        static_cast<int64_t>(generated_ids.size()) - params.step_offset;
 
     // Repetition penalty on every seen token, in double precision (the
     // reference casts the raw logits to float64 before any arithmetic).
@@ -135,7 +140,7 @@ int32_t loudr_sample(
     }
 
     // Below the EOS floor the stop token is out of reach.
-    if (generated_ids.size() < static_cast<size_t>(params.eos_floor) &&
+    if (generated_count < params.eos_floor &&
         params.stop_token >= 0 && params.stop_token < vocab) {
         scaled[static_cast<size_t>(params.stop_token)] = -std::numeric_limits<double>::infinity();
     }
@@ -155,7 +160,7 @@ int32_t loudr_sample(
     }
 
     // Gumbel-max draw; argmax breaks ties toward the lowest index.
-    const std::vector<double> noise = loudr_gumbel_row(params.seed, static_cast<int64_t>(generated_ids.size()), vocab);
+    const std::vector<double> noise = loudr_gumbel_row(params.seed, generated_count, vocab);
     int32_t best = 0;
     double best_score = -std::numeric_limits<double>::infinity();
     for (int64_t i = 0; i < vocab; ++i) {

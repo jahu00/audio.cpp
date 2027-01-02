@@ -3378,6 +3378,8 @@ audiocpp_add_model(chatterbox_turbo
 audiocpp_add_model(loudr
     SOURCES
         src/community_models/loudr/components/component_weights.cpp
+        src/community_models/loudr/components/loudr_chunking.cpp
+        src/community_models/loudr/components/loudr_edge_fade.cpp
         src/community_models/loudr/components/loudr_sampler.cpp
         src/community_models/loudr/t3_weights.cpp
         src/community_models/loudr/t3_component.cpp
@@ -3397,6 +3399,11 @@ add_executable(loudr_tokens EXCLUDE_FROM_ALL tests/loudr/loudr_tokens_main.cpp)
 target_link_libraries(loudr_tokens PRIVATE engine_runtime ggml)
 add_executable(loudr_t3_logits EXCLUDE_FROM_ALL tests/loudr/loudr_t3_logits_main.cpp)
 target_link_libraries(loudr_t3_logits PRIVATE engine_runtime ggml)
+# Standalone (no runtime deps): compare against loudkit's split_text via stdin/stdout.
+add_executable(loudr_chunking EXCLUDE_FROM_ALL
+    tests/loudr/loudr_chunking_main.cpp
+    src/community_models/loudr/components/loudr_chunking.cpp)
+target_include_directories(loudr_chunking PRIVATE src/community_models/loudr)
 
 audiocpp_add_model(ace_step
     SOURCES

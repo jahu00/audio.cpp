@@ -542,9 +542,6 @@ T3GenerateOutputs T3InferenceComponent::generate_speech_tokens(const T3GenerateR
     if (fused && use_cfg) {
         throw std::runtime_error("loudr fusion_mtp2 decode does not support CFG");
     }
-    if (fused && !request.initial_speech_tokens.empty()) {
-        throw std::runtime_error("loudr fusion_mtp2 decode does not support speech prefixes");
-    }
     const int64_t batch = use_cfg ? 2 : 1;
     TorchMt19937 rng(request.seed);
 
@@ -552,6 +549,12 @@ T3GenerateOutputs T3InferenceComponent::generate_speech_tokens(const T3GenerateR
     // tokens]; the bos row is appended explicitly by the sequence builder, so
     // the speech block carries only caller-supplied continuation tokens.
     std::vector<int32_t> generated_ids = request.initial_speech_tokens;
+    if (fused && generated_ids.size() % 2 != 0) {
+        // One slot per pair: an odd carry-over cannot be represented
+        // (loudkit generate(): prefix = prefix[:len - len % 2]).
+        generated_ids.pop_back();
+    }
+    const size_t prefix_count = generated_ids.size();
 
     T3GenerateOutputs outputs;
     outputs.predicted_tokens.reserve(static_cast<size_t>(request.max_new_tokens));
@@ -563,7 +566,10 @@ T3GenerateOutputs T3InferenceComponent::generate_speech_tokens(const T3GenerateR
     const auto batched_speech_tokens = repeat_tokens(generated_ids, batch);
     const int64_t text_length = static_cast<int64_t>(request.text_tokens.size());
     const int64_t speech_length = static_cast<int64_t>(generated_ids.size());
-    const int64_t dynamic_length = text_length + speech_length + 1;
+    // loudkit's fused prefix occupies one KV row per pair (fuse_pair slots),
+    // not one per token; the single-token path keeps one row per token.
+    const int64_t prefix_rows = fused ? speech_length / 2 : speech_length;
+    const int64_t dynamic_length = text_length + prefix_rows + 1;
 
     State::PrefixCache prefix_cache;
     bool prefix_cache_hit = false;
@@ -642,15 +648,36 @@ T3GenerateOutputs T3InferenceComponent::generate_speech_tokens(const T3GenerateR
         batched_text_tokens,
         batch,
         use_cfg);
-    const auto speech_embeddings = build_positioned_token_embeddings(
-        speech_embedding_weight,
-        weights_->speech_vocab,
-        speech_position_weight,
-        hidden_size,
-        batched_speech_tokens,
-        batch,
-        false,
-        /*position_offset=*/1);
+    std::vector<float> speech_embeddings;
+    if (fused && speech_length > 0) {
+        // loudkit's fused prefix: fuse_pair slots at learned positions 1..P/2
+        // (the same slot arithmetic the decoded pairs use).
+        speech_embeddings.assign(static_cast<size_t>(speech_length / 2 * hidden_size), 0.0f);
+        for (int64_t j = 0; j < speech_length / 2; ++j) {
+            const auto slot = fusion_pair_slot(
+                *weights_,
+                batched_speech_tokens[static_cast<size_t>(2 * j)],
+                batched_speech_tokens[static_cast<size_t>(2 * j + 1)],
+                j + 1,
+                speech_embedding_weight,
+                speech_position_weight,
+                hidden_size);
+            std::copy(
+                slot.begin(),
+                slot.end(),
+                speech_embeddings.data() + static_cast<ptrdiff_t>(j * hidden_size));
+        }
+    } else {
+        speech_embeddings = build_positioned_token_embeddings(
+            speech_embedding_weight,
+            weights_->speech_vocab,
+            speech_position_weight,
+            hidden_size,
+            batched_speech_tokens,
+            batch,
+            false,
+            /*position_offset=*/1);
+    }
 
     std::vector<float> sequence_embeddings(static_cast<size_t>(batch * dynamic_length * hidden_size), 0.0f);
     for (int64_t batch_index = 0; batch_index < batch; ++batch_index) {
@@ -659,20 +686,22 @@ T3GenerateOutputs T3InferenceComponent::generate_speech_tokens(const T3GenerateR
             const float * text_src = text_embeddings.data() + static_cast<ptrdiff_t>(batch_index * text_length * hidden_size);
             std::copy(text_src, text_src + static_cast<ptrdiff_t>(text_length * hidden_size), dst);
         }
-        const float * speech_src = speech_embeddings.data() + static_cast<ptrdiff_t>(batch_index * speech_length * hidden_size);
-        std::copy(
-            speech_src,
-            speech_src + static_cast<ptrdiff_t>(speech_length * hidden_size),
-            dst + static_cast<ptrdiff_t>(text_length * hidden_size));
+        // loudkit's _prefill_embeds layout: [cond | text | speech START |
+        // prefix continuation] -- the bos row precedes the continuation rows.
         const float * token_emb = speech_embedding_weight.data() + static_cast<ptrdiff_t>(kStartSpeechToken * hidden_size);
         const float * pos_emb = speech_position_weight.data();
-        float * bos_dst = dst + static_cast<ptrdiff_t>((text_length + speech_length) * hidden_size);
+        float * bos_dst = dst + static_cast<ptrdiff_t>(text_length * hidden_size);
         for (int64_t i = 0; i < hidden_size; ++i) {
             bos_dst[i] = token_emb[i] + pos_emb[i];
         }
+        const float * speech_src = speech_embeddings.data() + static_cast<ptrdiff_t>(batch_index * prefix_rows * hidden_size);
+        std::copy(
+            speech_src,
+            speech_src + static_cast<ptrdiff_t>(prefix_rows * hidden_size),
+            dst + static_cast<ptrdiff_t>((text_length + 1) * hidden_size));
     }
 
-    const int64_t total_length = prefix_cache.cond_length + text_length + speech_length;
+    const int64_t total_length = prefix_cache.cond_length + text_length + prefix_rows;
     std::vector<float> last_logits;
     auto step_started = std::chrono::steady_clock::now();
     T3PrefillBackendOutput prefill_output;
@@ -733,6 +762,9 @@ T3GenerateOutputs T3InferenceComponent::generate_speech_tokens(const T3GenerateR
             sampling_params.silence_token_ids = request.silence_token_ids;
             sampling_params.stop_token = kStopSpeechToken;
             sampling_params.eos_floor = request.eos_floor;
+            // A chunk prefix was seen but not generated: the Philox step and
+            // the EOS floor count only this window's generated tokens.
+            sampling_params.step_offset = static_cast<int64_t>(prefix_count);
             sampling_params.seed = request.seed;
             next_token = components::loudr_sample(step_logits, generated_ids, sampling_params);
         } else {
@@ -757,7 +789,7 @@ T3GenerateOutputs T3InferenceComponent::generate_speech_tokens(const T3GenerateR
         // rope positions advance once per pair. Either head may draw the
         // stop token -- when the first does, the second is not drawn at all,
         // so an odd token count is a normal end.
-        const int64_t token_budget = static_cast<int64_t>(request.initial_speech_tokens.size()) + request.max_new_tokens;
+        const int64_t token_budget = static_cast<int64_t>(prefix_count) + request.max_new_tokens;
         int64_t pair = 0;
         while (static_cast<int64_t>(generated_ids.size()) < token_budget) {
             std::copy_n(last_logits.data(), speech_vocab, logits.data());
@@ -782,7 +814,7 @@ T3GenerateOutputs T3InferenceComponent::generate_speech_tokens(const T3GenerateR
                 *weights_,
                 first,
                 second,
-                /*learned_position=*/pair + 1,
+                static_cast<int64_t>(prefix_count) / 2 + pair + 1,
                 speech_embedding_weight,
                 speech_position_weight,
                 hidden_size);
@@ -822,7 +854,7 @@ T3GenerateOutputs T3InferenceComponent::generate_speech_tokens(const T3GenerateR
             std::vector<float> next_embed(static_cast<size_t>(batch * hidden_size), 0.0f);
             for (int64_t batch_index = 0; batch_index < batch; ++batch_index) {
                 const float * token_emb = speech_embedding_weight.data() + static_cast<ptrdiff_t>(next_token * hidden_size);
-                const float * pos_emb = speech_position_weight.data() + static_cast<ptrdiff_t>(step + 1) * hidden_size;
+                const float * pos_emb = speech_position_weight.data() + static_cast<ptrdiff_t>(static_cast<int64_t>(prefix_count) + step + 1) * hidden_size;
                 float * dst = next_embed.data() + static_cast<ptrdiff_t>(batch_index * hidden_size);
                 for (int64_t i = 0; i < hidden_size; ++i) {
                     dst[i] = token_emb[i] + pos_emb[i];
@@ -848,7 +880,7 @@ T3GenerateOutputs T3InferenceComponent::generate_speech_tokens(const T3GenerateR
         }
     }
 
-    const size_t initial_count = request.initial_speech_tokens.size();
+    const size_t initial_count = prefix_count;
     if (generated_ids.size() > initial_count) {
         outputs.predicted_tokens.assign(generated_ids.begin() + static_cast<ptrdiff_t>(initial_count), generated_ids.end());
     } else {

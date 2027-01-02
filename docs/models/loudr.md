@@ -12,19 +12,24 @@ vocoder. It ships 64 built-in voice profiles across ten languages
 **Status: experimental.** Both the loudr-1 base model and loudr-1-turbo
 (`fusion_mtp2` two-token decode) load and generate audio end to end, validated
 bit-close against the loudkit Python reference (see
-[Parity](#parity-and-validation) below). This family lives under `community_models`
+[Parity](#parity-and-validation) below). Long-form text is handled the way
+loudkit does it: text splits at prose boundaries into window-sized chunks (a
+port of `frontend/chunking.py`, including the abbreviation/mid-sentence-period
+hold rules), each chunk renders under its own derived seed
+(`_derive(seed, 16 + i)`) with a six-token speech-token carry from the previous
+chunk, and the edge-faded renders concatenate (0.02 s raised-cosine fade, the
+bit-exact conformance ramp). This family lives under `community_models`
 rather than the core model tree because it does not yet carry the CUDA/Vulkan/Metal
 runtime test coverage core models have. Not yet supported:
 
 - **Voice cloning** via reference audio — the 64 shipped voice profiles are the
   only voices; a cloning request fails with a clear error.
 - **Streaming** — offline synthesis only.
-- **Long-form text** — one 255-token window (~10 s) per request; requests that
-  need more tokens are truncated with a warning. loudkit's sentence-chunked
-  multi-window rendering (`stream.joined`) is planned.
 - **Full text funnel** — plain-text synthesis works in all ten languages; the
   language-specific normalization (numbers, dates, letters) that loudkit's frontend
-  applies is English-complete and the other nine are planned.
+  applies is English-complete and the other nine are planned. Note: loudkit
+  splits the *normalized* text, so texts whose chunk boundaries depend on
+  number/date normalization may split differently until the funnel is ported.
 
 ## Packaging: convert the upstream checkpoint
 
@@ -87,7 +92,7 @@ audiocpp_cli --task tts --family loudr \
 | `voice_id` | `joe` | Built-in voice from the 64 shipped profiles. |
 | `seed` | random | Generation seed. loudR renders are seeded per render (Philox), so the same seed, text and voice reproduce the same speech tokens. |
 | `temperature` | `0.8` | T3 sampling temperature; must be > 0. |
-| `max_tokens` | `255` | Maximum generated speech tokens (the checkpoint's single-window size). Requests are **not** chunked: text that needs more than ~255 tokens (~10 s) is truncated with a warning; long-form chunking is planned. |
+| `max_tokens` | `255` | Maximum generated speech tokens per window (the checkpoint's window size). Longer texts are chunked at prose boundaries and the windows are rendered and joined automatically. |
 | `language` | `en` | Language tag (`en`, `es`, `de`, `pt`, `fr`, `it`, `pl`, `nl`, `sv`, `da`). |
 
 Sampling follows loudkit's LR-SAMPLER-v1 (repetition penalty 1.2 and min-p 0.05
@@ -131,10 +136,13 @@ Validated against loudkit 0.2.0 on CPU (same seed → same output):
   the pair invariants (one position per pair, either head may stop, sampler
   step counts tokens) plus the `head2`/`fuse` slot arithmetic (head2 logits
   match the ONNX `t3_head2` graph to ~1e-4). Waveform correlation 0.9999
-  against loudkit's fp32 reference. One caveat: loudkit's engine splits
-  multi-sentence text into per-sentence windows with per-chunk seeds before
-  decoding, while audio.cpp v1 renders a single window — multi-sentence input
-  will not match loudkit's joined output until long-form chunking lands.
+  against loudkit's fp32 reference.
+- **Long-form chunking**: token streams identical to loudkit's joined output
+  on multi-window texts — 229/229 tokens (2 chunks, pair-aligned prefix
+  carry) and 1813/1813 tokens (13 chunks, 72 s of audio) for turbo; 233/233
+  tokens (2 chunks, per-token prefix carry) for the base model. Waveform
+  correlations 0.9998–0.9999. The chunker itself matches loudkit's
+  `split_text` on every test input (including a 13-chunk passage).
 
 One known upstream variance: loudkit's torch-CPU backend runs T3 in fp16, whose
 logits differ from its fp32 ONNX export by up to ~3.0 — close sampled calls can

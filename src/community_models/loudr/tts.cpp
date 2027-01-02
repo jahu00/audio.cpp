@@ -1,5 +1,7 @@
 #include "engine/community_models/loudr/tts.h"
 
+#include "components/loudr_chunking.h"
+#include "components/loudr_edge_fade.h"
 #include "components/loudr_sampler.h"
 
 #include "engine/framework/io/json.h"
@@ -205,6 +207,40 @@ LoudrTTSComponent::LoudrTTSComponent(
             if (const auto * v = window->find("pad_token_id"); v != nullptr && v->is_number()) {
                 pad_token_id_ = static_cast<int32_t>(v->as_i64());
             }
+            if (const auto * v = window->find("max_speech_tokens"); v != nullptr && v->is_number()) {
+                window_max_speech_tokens_ = v->as_i64();
+            }
+        }
+        // Long-form chunking (manifest chunking section) and the render
+        // postprocess: edge fade, length ceiling, sample rate.
+        if (const auto * chunking = manifest.find("chunking"); chunking != nullptr) {
+            chunking_enabled_ = engine::io::json::optional_bool(*chunking, "enabled", chunking_enabled_);
+            if (const auto * v = chunking->find("max_tokens"); v != nullptr && v->is_number()) {
+                chunk_max_tokens_ = v->as_i64();
+            }
+            if (const auto * v = chunking->find("prefix_tokens"); v != nullptr && v->is_number()) {
+                chunk_prefix_tokens_ = v->as_i64();
+            }
+            if (const auto * seps = chunking->find("split_on"); seps != nullptr) {
+                chunk_split_on_.clear();
+                for (const auto & item : seps->as_array()) {
+                    chunk_split_on_.push_back(item.as_string());
+                }
+            }
+        }
+        if (const auto * fade = manifest.find("edge_fade_seconds"); fade != nullptr && fade->is_number()) {
+            edge_fade_seconds_ = fade->as_f32();
+        }
+        if (const auto * pp = manifest.find("postprocess"); pp != nullptr) {
+            if (const auto * v = pp->find("ceiling_speech_per_text_token"); v != nullptr && v->is_number()) {
+                ceiling_speech_per_text_token_ = v->as_f32();
+            }
+            if (const auto * v = pp->find("ceiling_slack_tokens"); v != nullptr && v->is_number()) {
+                ceiling_slack_tokens_ = v->as_i64();
+            }
+        }
+        if (const auto * sr = manifest.find("sample_rate"); sr != nullptr && sr->is_number()) {
+            sample_rate_ = sr->as_i64();
         }
         if (const auto * steps = manifest.find("n_cfm_timesteps"); steps != nullptr) {
             manifest_defaults_.flow_steps = steps->as_i64();
@@ -274,24 +310,139 @@ engine::codecs::s3gen::S3GenInferenceOutputs LoudrTTSComponent::generate(
     const LoudrGenerateConfig & config) const {
     const auto & profile = voice(voice_id);
 
+    // loudkit's engine: split at prose boundaries into window-sized chunks
+    // (frontend/chunking.py split_text), render each chunk under its own
+    // derived seed with a short speech-token carry, and concatenate the
+    // edge-faded renders (stream.joined).
+    components::LoudrChunkConfig chunk_config;
+    chunk_config.enabled = chunking_enabled_;
+    chunk_config.max_tokens = chunk_max_tokens_;
+    chunk_config.prefix_tokens = chunk_prefix_tokens_;
+    chunk_config.split_on = chunk_split_on_;
+    const auto chunks = components::loudr_split_text(
+        components::loudr_utf8_to_codepoints(text), chunk_config, language);
+    if (chunks.empty()) {
+        throw std::runtime_error(
+            "loudR: nothing to speak -- the text funnel removed every character");
+    }
+
+    // No carry across calls: audio.cpp has no streaming continuation, so the
+    // first chunk starts without a prefix.
+    std::vector<int32_t> prefix;
+    std::vector<float> waveform;
+    for (size_t chunk_index = 0; chunk_index < chunks.size(); ++chunk_index) {
+        const int64_t index = static_cast<int64_t>(chunk_index);
+        // loudkit windows_for_chunk: chunk 0 keeps the request seed, later
+        // chunks derive one (_STREAM_CHUNK = 16).
+        const uint64_t chunk_seed =
+            index == 0 ? config.seed : components::loudr_derive_seed(config.seed, 16 + index);
+        auto windows = windows_for_chunk(
+            chunks[chunk_index], language, profile, config, index, chunk_seed, prefix);
+        for (auto & window : windows) {
+            waveform.insert(waveform.end(), window.waveform.begin(), window.waveform.end());
+        }
+        // The carry comes off the last window of the chunk (pair-aligned
+        // under fusion_mtp2).
+        prefix = components::loudr_carry_pair_aligned(
+            windows.back().speech, chunk_prefix_tokens_, t3_weights_->fusion);
+    }
+
+    engine::codecs::s3gen::S3GenInferenceOutputs outputs;
+    outputs.waveform = std::move(waveform);
+    outputs.samples = static_cast<int64_t>(outputs.waveform.size());
+    return outputs;
+}
+
+std::vector<LoudrTTSComponent::WindowAudio> LoudrTTSComponent::windows_for_chunk(
+    const std::vector<uint32_t> & chunk,
+    const std::string & language,
+    const LoudrVoiceProfile & profile,
+    const LoudrGenerateConfig & config,
+    int64_t index,
+    uint64_t seed,
+    const std::vector<int32_t> & prefix) const {
+    (void)index;  // only the detectors consult it; not ported yet
+    const std::string chunk_text = components::loudr_codepoints_to_utf8(chunk);
+    WindowAudio window = render_window(chunk_text, language, profile, config, seed, prefix);
+    if (!window.hit_window_cap) {
+        return {std::move(window)};
+    }
+    // cap_resplit "word" (the shipped default): the chunk filled its window,
+    // so halve it at the word boundary nearest the middle. Both halves
+    // derive from the chunk seed, so a re-split cannot move any later
+    // chunk's seed; the second half's seed derives from the chunk seed
+    // (_STREAM_RESPLIT = 4096) and carries the first half's tail. A half
+    // that still overruns is not split again.
+    std::vector<uint32_t> first_codepoints;
+    std::vector<uint32_t> second_codepoints;
+    if (!components::loudr_split_in_half(chunk, first_codepoints, second_codepoints)) {
+        std::fprintf(stderr,
+                     "warning: loudr chunk %lld hit the %lld-token window and could not be "
+                     "split; its tail is not spoken.\n",
+                     static_cast<long long>(index),
+                     static_cast<long long>(window_max_speech_tokens_));
+        return {std::move(window)};
+    }
+    WindowAudio first = render_window(components::loudr_codepoints_to_utf8(first_codepoints),
+                                      language,
+                                      profile,
+                                      config,
+                                      seed,
+                                      prefix);
+    const auto second_prefix = components::loudr_carry_pair_aligned(
+        first.speech, chunk_prefix_tokens_, t3_weights_->fusion);
+    WindowAudio second = render_window(
+        components::loudr_codepoints_to_utf8(second_codepoints),
+        language,
+        profile,
+        config,
+        components::loudr_derive_seed(seed, 4096),
+        second_prefix);
+    if (first.hit_window_cap || second.hit_window_cap) {
+        std::fprintf(stderr,
+                     "warning: loudr chunk %lld still hit the %lld-token window after "
+                     "re-splitting; part of its text is not spoken.\n",
+                     static_cast<long long>(index),
+                     static_cast<long long>(window_max_speech_tokens_));
+    }
+    return {std::move(first), std::move(second)};
+}
+
+LoudrTTSComponent::WindowAudio LoudrTTSComponent::render_window(
+    const std::string & text,
+    const std::string & language,
+    const LoudrVoiceProfile & profile,
+    const LoudrGenerateConfig & config,
+    uint64_t chunk_seed,
+    const std::vector<int32_t> & prefix) const {
+    WindowAudio result;
     T3GenerateRequest request;
     request.speaker_embedding = profile.speaker_embedding;
     request.cond_prompt_speech_tokens = profile.cond_prompt_tokens;
     request.emotion_adv = {kEmotionNeutral};
     request.text_tokens = frontend_->encode(text, language);
-    request.max_new_tokens = config.max_tokens;
+    // loudkit's postprocess ceiling (ceiling_for): generation stops at
+    // int(n_text_tokens * ratio) + slack tokens whatever the model thinks.
+    const int64_t ceiling = std::min<int64_t>(
+        window_max_speech_tokens_,
+        static_cast<int64_t>(static_cast<double>(request.text_tokens.size()) *
+                                 ceiling_speech_per_text_token_) +
+            ceiling_slack_tokens_);
+    request.max_new_tokens = std::min(config.max_tokens, ceiling);
+    request.initial_speech_tokens = prefix;
     request.temperature = config.temperature;
     request.min_p = config.min_p;
     request.repetition_penalty = config.repetition_penalty;
     request.top_p = 1.0f;  // loudkit's sampler has no nucleus cutoff.
     request.do_sample = true;
-    request.seed = config.seed;
+    request.seed = chunk_seed;
     request.silence_token_ids = config.silence_token_ids;
     // loudkit: floor = max(min_tokens_floor, int(n_text_tokens * ratio)),
     // where n_text_tokens is the framed text token count.
     request.eos_floor = std::max<int64_t>(
         config.min_tokens_floor,
-        static_cast<int64_t>(static_cast<double>(request.text_tokens.size()) * config.min_tokens_text_ratio));
+        static_cast<int64_t>(static_cast<double>(request.text_tokens.size()) *
+                             config.min_tokens_text_ratio));
     request.guidance_scale = 0.0f;  // single-path: no CFG.
 
     const auto t3_outputs = t3_->generate_speech_tokens(request);
@@ -315,16 +466,10 @@ engine::codecs::s3gen::S3GenInferenceOutputs LoudrTTSComponent::generate(
     if (speech_tokens.empty()) {
         throw std::runtime_error("loudR T3 generated no speech tokens");
     }
-    if (!t3_outputs.hit_eos &&
-        t3_outputs.predicted_tokens.size() >= static_cast<size_t>(request.max_new_tokens)) {
-        // loudr v1 renders a single 255-token window per request; long-form
-        // chunking (loudkit's stream.joined) is not implemented yet, so text
-        // that needs more tokens is cut off. Warn instead of failing silently.
-        std::fprintf(stderr,
-                     "warning: loudr hit the %lld-token single-window limit; the text may "
-                     "be longer than one window and the audio may be truncated.\n",
-                     static_cast<long long>(request.max_new_tokens));
-    }
+    result.speech = std::move(speech_tokens);
+    // loudkit: hit_window = not ended and len(gen) >= window.max_speech_tokens.
+    result.hit_window_cap = !t3_outputs.hit_eos &&
+        static_cast<int64_t>(t3_outputs.predicted_tokens.size()) >= window_max_speech_tokens_;
 
     engine::codecs::s3gen::S3GenConditioning ref;
     // loudkit's window recipe (models/windowing.py frame_windows): with a
@@ -332,8 +477,8 @@ engine::codecs::s3gen::S3GenInferenceOutputs LoudrTTSComponent::generate(
     // static_length query] tokens, the query padded with pad_token_id, and
     // the prompt mel cut to the truncated prompt length. Without one, exact
     // lengths and the full prompt.
-    std::vector<int32_t> flow_speech_tokens = speech_tokens;
-    int64_t real_speech_tokens = static_cast<int64_t>(speech_tokens.size());
+    std::vector<int32_t> flow_speech_tokens = result.speech;
+    int64_t real_speech_tokens = static_cast<int64_t>(result.speech.size());
     if (static_window_length_ > 0) {
         const int64_t full_prompt = static_cast<int64_t>(profile.prompt_tokens.size());
         // loudkit frame_windows: the prompt is always static_prompt_tokens
@@ -371,8 +516,12 @@ engine::codecs::s3gen::S3GenInferenceOutputs LoudrTTSComponent::generate(
     ref.embedding = profile.flow_embedding;
     ref.embedding_size = static_cast<int64_t>(profile.flow_embedding.size());
 
-    return synthesize_waveform(
-        *s3gen_, ref, flow_speech_tokens, real_speech_tokens, config.flow_steps, config.seed);
+    result.waveform = synthesize_waveform(
+        *s3gen_, ref, flow_speech_tokens, real_speech_tokens, config.flow_steps, chunk_seed)
+                          .waveform;
+    // loudkit render_window: the edge fade is part of the rendered bytes.
+    components::loudr_fade_edges(result.waveform, edge_fade_seconds_, sample_rate_);
+    return result;
 }
 
 }  // namespace engine::community_models::loudr

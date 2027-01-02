@@ -27,7 +27,7 @@ LoudrGenerateConfig make_generate_config(
     if (const auto value = runtime::parse_u32_option(options, {"max_tokens"})) {
         config.max_tokens = *value;
     }
-    if (const auto value = runtime::parse_u32_option(options, {"seed"})) {
+    if (const auto value = runtime::parse_u64_option(options, {"seed"})) {
         config.seed = *value;
     }
     return config;

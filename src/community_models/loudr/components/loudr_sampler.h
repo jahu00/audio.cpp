@@ -49,6 +49,11 @@ struct LoudrSamplingParams {
     // Tokens generated so far (== the sampler's step index); below
     // `eos_floor` the stop token is masked out.
     int64_t eos_floor = 0;
+    // Tokens seen but not generated in this window (the chunk-prefix carry):
+    // the step index and the EOS floor count only generated tokens (loudkit's
+    // _draw uses len(out), which excludes the prefix); the repetition penalty
+    // still sees all of them.
+    int64_t step_offset = 0;
     uint64_t seed = 0;
 };
 

@@ -21,7 +21,9 @@ struct LoudrGenerateConfig {
     float min_p = 0.05f;
     float repetition_penalty = 1.2f;
     int64_t max_tokens = 255;
-    uint32_t seed = 0;
+    // 64-bit: long-form chunking derives per-chunk seeds with loudkit's
+    // _derive hash, and the Philox noise keys use both halves.
+    uint64_t seed = 0;
     // Flow Euler steps; the checkpoint's n_cfm_timesteps (2 for loudR-1).
     int64_t flow_steps = 2;
     // LR-SAMPLER-v1 extras from the manifest: pause tokens exempt from the
@@ -64,6 +66,36 @@ public:
 private:
     const LoudrVoiceProfile & voice(const std::string & voice_id) const;
 
+    // One rendered window: stripped speech tokens plus the edge-faded audio.
+    struct WindowAudio {
+        std::vector<int32_t> speech;
+        std::vector<float> waveform;
+        bool hit_window_cap = false;
+    };
+
+    // One window end to end: tokens -> strip -> static-window flow -> vocoder
+    // -> edge fade. `chunk_seed` is the window's loudkit seed (the chunk seed
+    // itself; flow/vocoder derive from it inside).
+    WindowAudio render_window(
+        const std::string & text,
+        const std::string & language,
+        const LoudrVoiceProfile & profile,
+        const LoudrGenerateConfig & config,
+        uint64_t chunk_seed,
+        const std::vector<int32_t> & prefix) const;
+
+    // loudkit windows_for_chunk: one window, or two when the chunk filled its
+    // window and cap_resplit is "word" (both halves derive from the chunk
+    // index, so a re-split cannot move any later chunk's seed).
+    std::vector<WindowAudio> windows_for_chunk(
+        const std::vector<uint32_t> & chunk,
+        const std::string & language,
+        const LoudrVoiceProfile & profile,
+        const LoudrGenerateConfig & config,
+        int64_t index,
+        uint64_t seed,
+        const std::vector<int32_t> & prefix) const;
+
     std::shared_ptr<const LoudrAssets> assets_;
     std::shared_ptr<const LoudrTextFrontend> frontend_;
     std::shared_ptr<const T3InferenceWeights> t3_weights_;
@@ -77,6 +109,20 @@ private:
     int64_t static_window_length_ = 0;
     int64_t static_prompt_tokens_ = 0;
     int32_t pad_token_id_ = 0;
+    // Long-form chunking (manifest chunking section): text is split at prose
+    // boundaries, each chunk renders under its own derived seed with a short
+    // speech-token carry, and the edge-faded renders concatenate.
+    bool chunking_enabled_ = true;
+    int64_t chunk_max_tokens_ = 255;
+    int64_t chunk_prefix_tokens_ = 6;
+    std::vector<std::string> chunk_split_on_ = {". ", "! ", "? ", "; ", ", "};
+    double edge_fade_seconds_ = 0.0;
+    int64_t sample_rate_ = 24000;
+    // Postprocess length ceiling (manifest postprocess): generation stops at
+    // int(n_text_tokens * ratio) + slack tokens whatever the model thinks.
+    double ceiling_speech_per_text_token_ = 4.0;
+    int64_t ceiling_slack_tokens_ = 40;
+    int64_t window_max_speech_tokens_ = 255;
     std::vector<std::string> voice_ids_;
     mutable std::unordered_map<std::string, LoudrVoiceProfile> voice_cache_;
     mutable std::mutex voice_cache_mutex_;
