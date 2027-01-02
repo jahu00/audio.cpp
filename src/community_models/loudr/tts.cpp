@@ -124,7 +124,8 @@ LoudrTTSComponent::~LoudrTTSComponent() = default;
 
 LoudrTTSComponent::LoudrTTSComponent(
     std::shared_ptr<const LoudrAssets> assets,
-    const engine::core::ExecutionContext & execution_context)
+    const engine::core::ExecutionContext & execution_context,
+    engine::assets::TensorStorageType s3gen_storage_type)
     : assets_(std::move(assets)) {
     if (assets_ == nullptr) {
         throw std::runtime_error("loudR TTS component requires assets");
@@ -162,13 +163,24 @@ LoudrTTSComponent::LoudrTTSComponent(
     // loudR's mel2wav ships plain weights (no torch weight-norm parametrization),
     // so the HiFT vocoder loads under the Canonical layout -- the same layout the
     // repacked Chatterbox Turbo package uses.
+    //
+    // Weight storage: the reference datapath is fp32 (loudkit's ONNX export
+    // upcasts the fp16 checkpoint weights), and the storage type changes the
+    // numbers, not just the footprint: the CPU backend upcasts fp16 weights
+    // inside its fp32 kernels, but the Vulkan backend computes mixed fp16-weight
+    // matmuls at reduced precision (measured: mel rms diff 1.1e-2 native vs
+    // 1.1e-3 f32, waveform corr vs the CPU render 0.944 native vs 0.9999 f32 --
+    // the HiFT NSF cumulative-phase accumulator amplifies any mel noise). So the
+    // default stores the flow estimator F32 (lossless: the values originate in
+    // fp16) on every backend; `loudr.weight_type=native` opts back into the
+    // checkpoint's fp16 storage for memory-bound deployments.
     engine::codecs::s3gen::S3GenWeightBinding s3gen_binding;
     s3gen_binding.vocoder_layout = engine::modules::HiftVocoderWeightLayout::Canonical;
     s3gen_ = std::make_unique<engine::codecs::s3gen::S3GenRuntime>(
         assets_->s3gen_weights,
         execution_context,
         s3gen_config,
-        engine::codecs::s3gen::S3GenRuntimeOptions{engine::assets::TensorStorageType::Native},
+        engine::codecs::s3gen::S3GenRuntimeOptions{s3gen_storage_type},
         s3gen_binding);
 
     voice_ids_ = list_loudr_voices(*assets_->voices);

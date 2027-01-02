@@ -40,6 +40,25 @@ std::string option_or(const std::unordered_map<std::string, std::string> & optio
     return (it != options.end() && !it->second.empty()) ? it->second : fallback;
 }
 
+// `loudr.weight_type` selects the S3Gen weight storage. The default is F32,
+// not the package's native fp16: the reference datapath is fp32 and the GPU
+// backends compute mixed fp16-weight matmuls at reduced precision (the mel
+// noise then rides the HiFT NSF phase accumulator into an audible waveform
+// divergence -- see the storage rationale in tts.cpp). "native" opts back into
+// the checkpoint's fp16 storage for memory-bound deployments. Quantized S3Gen
+// storage is not validated for this family, so it is refused here.
+engine::assets::TensorStorageType s3gen_weight_storage(const runtime::SessionOptions & options) {
+    for (const auto & [key, value] : options.options) {
+        (void)value;
+        if (key.rfind("loudr.", 0) == 0 && key != "loudr.weight_type") {
+            throw std::runtime_error("unknown loudR session option: " + key);
+        }
+    }
+    return runtime::parse_tensor_storage_option(
+        options.options, "loudr.weight_type", engine::assets::TensorStorageType::F32,
+        {engine::assets::TensorStorageType::F32, engine::assets::TensorStorageType::Native});
+}
+
 }  // namespace
 
 LoudrSession::LoudrSession(
@@ -56,6 +75,7 @@ LoudrSession::LoudrSession(
     if (task_.mode != runtime::RunMode::Offline) {
         throw std::runtime_error("loudR session only supports offline mode");
     }
+    s3gen_storage_ = s3gen_weight_storage(options);
 }
 
 LoudrSession::~LoudrSession() = default;
@@ -80,7 +100,8 @@ void LoudrSession::prepare(const runtime::SessionPreparationRequest & request) {
             "implemented) -- use one of the 64 built-in voices via the voice_id option");
     }
     if (!component_) {
-        component_ = std::make_unique<LoudrTTSComponent>(assets_, execution_context());
+        component_ =
+            std::make_unique<LoudrTTSComponent>(assets_, execution_context(), s3gen_storage_);
     }
     mark_prepared();
 }

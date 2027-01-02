@@ -18,9 +18,10 @@ port of `frontend/chunking.py`, including the abbreviation/mid-sentence-period
 hold rules), each chunk renders under its own derived seed
 (`_derive(seed, 16 + i)`) with a six-token speech-token carry from the previous
 chunk, and the edge-faded renders concatenate (0.02 s raised-cosine fade, the
-bit-exact conformance ramp). This family lives under `community_models`
-rather than the core model tree because it does not yet carry the CUDA/Vulkan/Metal
-runtime test coverage core models have. Not yet supported:
+bit-exact conformance ramp). Runs on the CPU and Vulkan backends (validated on
+an AMD RX 7900 XTX; see [Performance](#performance)); CUDA and Metal are not
+yet exercised. This family lives under `community_models` rather than the core
+model tree until it carries that full backend coverage. Not yet supported:
 
 - **Voice cloning** via reference audio — the 64 shipped voice profiles are the
   only voices; a cloning request fails with a clear error.
@@ -107,6 +108,12 @@ audiocpp_cli --task tts --family loudr \
 | `max_tokens` | `255` | Maximum generated speech tokens per window (the checkpoint's window size). Longer texts are chunked at prose boundaries and the windows are rendered and joined automatically. |
 | `language` | `en` | Language tag (`en`, `es`, `de`, `pt`, `fr`, `it`, `pl`, `nl`, `sv`, `da`). |
 
+Session option (use with `--session-option`):
+
+| Option | Default | Meaning |
+|---|---|---|
+| `loudr.weight_type` | `f32` | S3Gen weight storage. `f32` keeps the flow on the reference's fp32 datapath — the checkpoint stores the flow estimator in fp16, and GPU backends compute mixed fp16-weight matmuls at reduced precision, which the HiFT NSF phase accumulator amplifies into an audible divergence (waveform corr vs the CPU render: 0.94 native, 0.9999 f32). `native` keeps the checkpoint's fp16 storage (~143 MB less RAM/VRAM) for memory-bound deployments. T3 always runs float32 regardless. |
+
 Sampling follows loudkit's LR-SAMPLER-v1 (repetition penalty 1.2 and min-p 0.05
 come from the checkpoint manifest; the manifest's pause-token exemptions and EOS
 floor are honored). `min_p`/`repetition_penalty` are not exposed as request
@@ -127,6 +134,22 @@ sophie, soren, stefan, thorsten, tiago, tomasz, tugao, zofia.
 Voices with shorter prompt profiles (e.g. `emma`: 231 prompt tokens) are padded to
 the model's static conditioning window exactly like loudkit's `frame_windows`, so
 every voice renders with the same 493-token flow row.
+
+## Performance
+
+Measured on an AMD Radeon RX 7900 XTX (RADV / Mesa 25.2.8, Vulkan SDK
+1.4.363), 8-core CPU host, Release build, one session, seed fixed:
+
+| Model | Request (22.9 s of audio) | Steady-state render | RTF |
+|---|---|---|---|
+| loudr-1-turbo | 4-sentence prose passage | 6.70–6.81 s across 6 identical requests | ~0.30 |
+| loudr-1 (base) | same | 3.60–3.65 s | ~0.16 |
+
+Retained VRAM stabilises after the first request: ~1.3 GB above the desktop
+baseline, flat across repeated same-size requests (no growth). The base model
+rendering faster than turbo is a `fusion_mtp2` characteristic — the pair loop's
+host-side head2/fuse arithmetic costs more than the halved step count saves on
+this GPU; both are far under the 1.0 bar.
 
 ## Parity and validation
 
@@ -149,10 +172,17 @@ Validated against loudkit 0.2.0 on CPU (same seed → same output):
   an acronym and a currency symbol ("On March 7, 2026, NATO spent $3.5
   billion on 12 radar systems.") matches loudkit 154/154 tokens at waveform
   correlation 0.99998.
-- **Audio**: flow mel correlation 1.000000; waveform correlation 0.9989–0.9999
-  across three voices and two text lengths (residual is fp16-estimator
-  accumulation order). loudkit's deterministic Philox noise fields (per-stage
+- **Audio**: flow mel correlation 1.000000; waveform correlation 0.9999–0.99998
+  against loudkit's fp32 reference across three voices and several text lengths
+  (default `f32` S3Gen storage; the residual is fp32 accumulation order between
+  ggml and torch). loudkit's deterministic Philox noise fields (per-stage
   derived seeds, Box-Muller gaussian fields) are reproduced exactly.
+- **Vulkan** (RX 7900 XTX): identical sampled token streams to the CPU render
+  on every parity case (short, funnel-normalized, and the nine-chunk turbo
+  passage); waveform correlation 0.9997–0.9998 against the CPU render at the
+  default `f32` storage (with `loudr.weight_type=native` the GPU flow runs at
+  reduced precision — see the session option table above). A→B→A batch runs
+  are bit-identical in-session and against fresh processes.
 - **loudr-1-turbo** (`fusion_mtp2`): identical token streams to loudkit —
   77/77 tokens (39 decode pairs) for a single-sentence emma case, exercising
   the pair invariants (one position per pair, either head may stop, sampler

@@ -81,9 +81,10 @@
       {
         "name": "weight_type",
         "type": "enum",
-        "values": ["native", "f32", "f16", "q8_0"],
-        "description": "Weight storage type for T3 and S3Gen graphs; defaults to the package's native storage. The S3Gen mel2wav HiFT source and flow encoder keep float32 regardless (per the upstream dtype rationale).",
-        "required": false
+        "values": ["f32", "native"],
+        "description": "S3Gen weight storage. Defaults to f32: the reference datapath is fp32 and GPU backends compute the checkpoint's fp16 flow-estimator weights at reduced precision, which the HiFT NSF phase accumulator amplifies into audible divergence. 'native' keeps the checkpoint's fp16 storage for memory-bound deployments. T3 always runs float32 for reference parity; the mel2wav HiFT source and flow encoder keep float32 regardless (per the upstream dtype rationale).",
+        "required": false,
+        "default": "f32"
       }
     ],
     "load": []

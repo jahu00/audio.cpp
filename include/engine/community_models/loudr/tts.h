@@ -45,9 +45,15 @@ struct LoudrGenerateConfig {
 // profiles are the only voices.
 class LoudrTTSComponent {
 public:
+    // `s3gen_storage_type` selects the S3Gen weight storage (the session maps
+    // the `loudr.weight_type` option onto it; the default F32 keeps the flow on
+    // the reference's fp32 datapath on every backend -- see tts.cpp). T3 always
+    // loads F32 for reference parity regardless.
     LoudrTTSComponent(
         std::shared_ptr<const LoudrAssets> assets,
-        const engine::core::ExecutionContext & execution_context);
+        const engine::core::ExecutionContext & execution_context,
+        engine::assets::TensorStorageType s3gen_storage_type =
+            engine::assets::TensorStorageType::F32);
     // Out-of-line: the funnel tables are an incomplete type in this header.
     ~LoudrTTSComponent();
 

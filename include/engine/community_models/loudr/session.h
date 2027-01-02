@@ -29,6 +29,9 @@ private:
     runtime::TaskSpec task_;
     std::shared_ptr<const LoudrAssets> assets_;
     std::unique_ptr<LoudrTTSComponent> component_;
+    // `loudr.weight_type` (default F32): the S3Gen weight storage the prepared
+    // component loads with; see the storage rationale in tts.cpp.
+    engine::assets::TensorStorageType s3gen_storage_ = engine::assets::TensorStorageType::F32;
 };
 
 }  // namespace engine::community_models::loudr
